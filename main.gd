@@ -26,13 +26,14 @@ const GRID_ORIGIN := Vector2(440, 40)
 const CELL := 80.0
 const COLS := 5
 const ROWS := 5
-const FIELD := Rect2(450, 456, 380, 150)   # where gimmicks may be placed
+const FIELD := Rect2(450, 456, 380, 150)   # the open area between the launch spot and the grid
+const PLACE_AREA := Rect2(440, 40, 400, 560)  # gimmicks go anywhere on the grid or the field
 const LAUNCH := Vector2(640, 652)
 
 const MAX_DRAG := 150.0
 const MIN_DRAG := 10.0
 const MAX_SPEED := 950.0
-const PREVIEW_BOUNCES := 2                 # how far the aim arrow shows the path
+const PREVIEW_LANDINGS := 2                # aim preview: the path up to this many touchdowns (F1: all)
 const MAX_ROLL_TIME := 5.0                 # a shot is cut off after this, to keep the tempo
 
 # perspective camera (see _setup_camera)
@@ -40,16 +41,18 @@ const PITCH_DEG := 55.0                    # 90 = straight down, lower = flatter
 const CAM_DIST := 1100.0                   # farther = weaker perspective
 const VIEW_RECT := Rect2(404, 8, 472, 704)  # where the table is drawn on screen
 const TABLE_THICKNESS := 30.0
+const CUP_SINK := 6.0                      # how far a ball in a cup sits below the table top
+const POP_MSEC := 600
 
 const ROUNDS := 3
 const SHOTS_PER_ROUND := 2
-const GIMMICK_TYPES := ["bumper", "wall", "booster", "mud"]
-const GIMMICK_NAME := {"bumper": "バンパー", "wall": "かべ", "booster": "ブースター", "mud": "ぬかるみ"}
+const GIMMICK_TYPES := ["bumper", "wall", "spinner", "trampoline"]
+const GIMMICK_NAME := {"bumper": "バンパー", "wall": "かべ", "spinner": "回転羽", "trampoline": "ぽんぽこ台"}
 const GIMMICK_DESC := {
 	"bumper": "当たると勢いよく弾き返す",
 	"wall": "ボールを反射する。回転できる",
-	"booster": "矢印の向きに加速させる。回転できる",
-	"mud": "上を通るボールを減速させる",
+	"spinner": "ボールが動く間ぐるぐる回って打ち返す",
+	"trampoline": "乗ったボールを高く跳ね上げる",
 }
 const CHOICES := 3
 const MISS_TEXT := {
@@ -62,7 +65,8 @@ const GIMMICK_SPACING := 60.0
 
 const MISS_GIFT_VALUE := 5.0     # how much the CPU fears handing over a free placement
 const CPU_AIM_ERROR_DEG := 3.0   # CPU's shaky hand; 0 = perfect aim
-const CPU_FRAME_BUDGET_USEC := 6000
+const CPU_FRAME_BUDGET_USEC := 9000
+const CPU_SIM_TIME := 3.5         # how far ahead the CPU plays each candidate shot
 const CPU_MIN_THINK_SEC := 0.8   # so the CPU's turn is visible even when it decides fast
 
 var sim: BoardSim
@@ -85,8 +89,9 @@ var mouse := Vector2.ZERO                  # on screen
 var mouse_w := Vector2.ZERO                # the table point under the mouse
 var preview := PackedVector3Array()        # predicted path: x, y, height
 var landings := PackedVector3Array()       # where the predicted path touches down
-var show_path := false                     # debug: F1 shows the full predicted path while aiming
+var show_path := false                     # debug: F1 shows the whole predicted path while aiming
 var miss_marks := []                       # [{pos, team, reason, time}] for the last shot's misses
+var pops := []                             # [{pos, time}] rings where balls just dropped into cups
 
 var choices: Array = []
 var selected := 0
@@ -124,6 +129,7 @@ func new_game() -> void:
 	dragging = false
 	_clear_preview()
 	miss_marks.clear()
+	pops.clear()
 	round_i = 0
 	start_round()
 
@@ -172,7 +178,7 @@ func next_turn() -> void:
 # --- turn flow ---------------------------------------------------------------
 
 func _launch(v: Vector2, t: int) -> void:
-	sim.add_ball(LAUNCH, v, t, BoardSim.loft_for(v))
+	sim.add_shot(LAUNCH, v, t)
 	shots_left[t] -= 1
 	shots_taken += 1
 	roll_time = 0.0
@@ -189,6 +195,9 @@ func _physics_process(_delta: float) -> void:
 	for k in steps:
 		sim.step()
 		roll_time += BoardSim.DT
+		for c in sim.captures:
+			pops.append({"pos": c, "time": Time.get_ticks_msec()})  # スポッ effect
+		sim.captures.clear()
 		if sim.is_at_rest() or roll_time > MAX_ROLL_TIME:
 			if roll_time > MAX_ROLL_TIME:
 				for i in sim.pos.size():
@@ -315,12 +324,12 @@ func _cpu_choose_shot(t: int) -> Vector2:
 	var best_v := Vector2.UP * MAX_SPEED * 0.6
 	var best := -INF
 	var frame_start := Time.get_ticks_usec()
-	for a in range(-16, 17):
-		for p in 5:
-			var v := Vector2.UP.rotated(deg_to_rad(a * 5.0)) * lerpf(0.4, 1.0, p / 4.0) * MAX_SPEED
+	for a in range(-13, 14):  # -78..78 degrees in 6-degree steps
+		for p in 6:
+			var v := Vector2.UP.rotated(deg_to_rad(a * 6.0)) * lerpf(0.25, 1.0, p / 5.0) * MAX_SPEED
 			var s := sim.copy()
-			s.add_ball(LAUNCH, v, t, BoardSim.loft_for(v))
-			s.simulate_until_rest(MAX_ROLL_TIME)
+			s.add_shot(LAUNCH, v, t)
+			s.simulate_until_rest(CPU_SIM_TIME)
 			var val := _evaluate(s, t) + randf() * 0.01
 			if val > best:
 				best = val
@@ -370,14 +379,14 @@ func _best_gift_cell(t: int) -> Vector2i:
 func _cpu_place(t: int) -> void:
 	var type: String = GIMMICK_TYPES.pick_random()
 	for attempt in 200:
-		var p := Vector2(randf_range(FIELD.position.x, FIELD.end.x), randf_range(FIELD.position.y, FIELD.end.y))
+		var p := Vector2(randf_range(PLACE_AREA.position.x, PLACE_AREA.end.x), randf_range(PLACE_AREA.position.y, PLACE_AREA.end.y))
 		if _can_place(p):
 			_add_gimmick(type, p, randi_range(0, 7) * PI / 4.0, t)
 			return
 
 
 func _can_place(p: Vector2) -> bool:
-	if not FIELD.grow(-20).has_point(p):
+	if not PLACE_AREA.grow(-20).has_point(p):
 		return false
 	for g in sim.gimmicks:
 		if p.distance_to(g.pos) < GIMMICK_SPACING:
@@ -459,11 +468,11 @@ func _shot_velocity(pull: Vector2) -> Vector2:
 
 func _update_preview() -> void:
 	var pull := drag_start_w - mouse_w
-	if pull.length() < MIN_DRAG or not show_path:
-		_clear_preview()  # normal play shows only the aim arrow
+	if pull.length() < MIN_DRAG:
+		_clear_preview()
 		return
 	var v := _shot_velocity(pull)
-	var r := sim.trace(LAUNCH, v, BoardSim.loft_for(v), PREVIEW_BOUNCES)
+	var r := sim.trace(LAUNCH, v, 99 if show_path else PREVIEW_LANDINGS)
 	preview = r.points
 	landings = r.landings
 
@@ -561,9 +570,9 @@ func _draw() -> void:
 	_draw_lines()
 	# flat gimmicks lie on the table, under everything else
 	for g in sim.gimmicks:
-		if g.type == "booster" or g.type == "mud":
+		if g.type == "trampoline":
 			_draw_gimmick(g, 1.0)
-	if state == State.PLACE and FIELD.has_point(mouse_w):
+	if state == State.PLACE and PLACE_AREA.has_point(mouse_w):
 		var ghost := {"type": choices[selected], "pos": mouse_w, "rot": ghost_rot, "team": PLAYER}
 		_draw_gimmick(ghost, 0.8 if _can_place(mouse_w) else 0.25)
 	if state == State.GIFT:
@@ -582,7 +591,7 @@ func _draw() -> void:
 		_draw_shadow(sim.pos[i], sim.z[i])
 		items.append({"y": sim.pos[i].y, "ball": i})
 	for g in sim.gimmicks:
-		if g.type == "bumper" or g.type == "wall":
+		if g.type != "trampoline":
 			items.append({"y": g.pos.y, "gimmick": g})
 	var waiting_ball := -1
 	if state == State.AIM:
@@ -590,19 +599,24 @@ func _draw() -> void:
 	elif state == State.CPU_THINK and gift_queue.is_empty():
 		waiting_ball = current_team
 	if waiting_ball >= 0:
-		_draw_shadow(LAUNCH, 0.0)
+		_draw_shadow(LAUNCH, BoardSim.LAUNCH_H)
 		items.append({"y": LAUNCH.y, "launch": waiting_ball})
 	items.sort_custom(func(a, b): return a.y < b.y)
 	for it in items:
 		if it.has("ball"):
-			_draw_ball(sim.pos[it.ball], sim.z[it.ball], sim.team[it.ball], 1.0)
+			var i: int = it.ball
+			var h: float = sim.z[i]
+			if not sim._moving(i) and sim.cell_of(sim.pos[i]).x >= 0:
+				h = -CUP_SINK  # sitting in a cup
+			_draw_ball(sim.pos[i], h, sim.team[i], 1.0)
 		elif it.has("gimmick"):
 			_draw_gimmick(it.gimmick, 1.0)
 		else:
-			_draw_ball(LAUNCH, 0.0, it.launch, 1.0 if state == State.AIM else 0.6)
+			_draw_ball(LAUNCH, BoardSim.LAUNCH_H, it.launch, 1.0 if state == State.AIM else 0.6)
 
 	if state == State.AIM and dragging:
 		_draw_aim_air()
+	_draw_pops()
 	_draw_miss_marks()
 	_draw_panels()
 	if show_path:
@@ -629,6 +643,19 @@ func _draw_table() -> void:
 	draw_colored_polygon(_proj_poly(rail, 14.0), Color("8a5a35"))
 	draw_colored_polygon(_proj_poly(_rot_rect(FIELD.get_center(), FIELD.size, 0.0)), Color(1, 1, 1, 0.05))
 	draw_colored_polygon(_proj_poly(_circle_pts(LAUNCH, BoardSim.BALL_R + 7)), Color(1, 1, 1, 0.12))
+
+
+## A ring that widens and fades where a ball dropped into a cup.
+func _draw_pops() -> void:
+	var now := Time.get_ticks_msec()
+	for p in pops:
+		var age: float = (now - p.time) / float(POP_MSEC)
+		if age >= 1.0:
+			continue
+		var ring := _proj_poly(_circle_pts(p.pos, BoardSim.CUP_R * (0.8 + age * 0.9), 24))
+		ring.append(ring[0])
+		draw_polyline(ring, Color(1, 1, 0.8, 1.0 - age), 3.0)
+		_text("スポッ", _proj(p.pos, 40.0 + age * 30.0) + Vector2(-22, 0), 18, Color(1, 1, 0.8, 1.0 - age))
 
 
 ## A red X and the reason where each ball of the last shot missed; fades out.
@@ -661,6 +688,11 @@ func _draw_grid() -> void:
 			draw_colored_polygon(_proj_poly(_rot_rect(r.get_center(), r.size, 0.0)), Color("357a59").lerp(Color("e8c15a"), (v - 1) * 0.3))
 			var px := _px(r.position)
 			_text(str(v), _proj(r.position + Vector2(6, 20)), int(18 * px), Color(0, 0, 0, 0.55))
+			# the cup a bouncing ball can drop into
+			var cup := _proj_poly(_circle_pts(r.get_center(), BoardSim.CUP_R, 24))
+			draw_colored_polygon(cup, Color(0, 0, 0, 0.28))
+			cup.append(cup[0])
+			draw_polyline(cup, Color(1, 1, 1, 0.18), 1.5)
 
 
 func _draw_lines() -> void:
@@ -676,9 +708,13 @@ func _draw_lines() -> void:
 
 
 func _draw_shadow(p: Vector2, h: float) -> void:
-	# the higher the ball, the smaller and fainter its shadow
-	var k := clampf(1.0 - h / 160.0, 0.35, 1.0)
-	draw_colored_polygon(_proj_poly(_circle_pts(p + Vector2(2, 2), BoardSim.BALL_R * k, 16)), Color(0, 0, 0, 0.35 * k))
+	# the higher the ball, the smaller and fainter its shadow, but it never vanishes:
+	# the shadow is how you tell where a high ball will come down
+	var k := clampf(1.0 - h / 400.0, 0.6, 1.0)
+	draw_colored_polygon(_proj_poly(_circle_pts(p, BoardSim.BALL_R * k, 16)), Color(0, 0, 0, 0.45 * k))
+	if h > 20.0:
+		# a faint line from the ball down to its shadow
+		draw_line(_proj(p), _proj(p, h + BoardSim.BALL_R), Color(1, 1, 1, 0.18), 1.5)
 
 
 func _draw_ball(p: Vector2, h: float, t: int, alpha: float) -> void:
@@ -761,17 +797,30 @@ func _draw_gimmick(g: Dictionary, alpha: float) -> void:
 			draw_colored_polygon(_proj_poly(slab, BoardSim.WALL_H), Color(Color("e8e8e8"), alpha))
 			var axis := Vector2.RIGHT.rotated(rot) * BoardSim.WALL_LEN * 0.45
 			draw_line(_proj(p - axis, BoardSim.WALL_H), _proj(p + axis, BoardSim.WALL_H), tint, 2.0)
-		"booster":
-			var rect := _rot_rect(p, BoardSim.BOOSTER_SIZE, rot)
-			draw_colored_polygon(_proj_poly(rect), Color(Color("2ec4b6"), 0.7 * alpha))
-			var dir := Vector2.UP.rotated(rot)
-			for k in 2:
-				_arrow_head_on_table(p + dir * (k * 18.0 - 6.0), dir, Color(1, 1, 1, 0.8 * alpha), 12.0)
-			_outline(_proj_poly(rect), tint)
-		"mud":
-			var rect := _rot_rect(p, BoardSim.MUD_SIZE, rot)
-			draw_colored_polygon(_proj_poly(rect), Color(Color("7a5230"), 0.85 * alpha))
-			_outline(_proj_poly(rect), tint)
+		"spinner":
+			# a turning two-bladed bar on a post; its angle follows the sim clock
+			var axis := Vector2.RIGHT.rotated(sim.spinner_angle(g, sim.time)) * BoardSim.SPIN_LEN * 0.5
+			var blade := _rot_rect(p, Vector2(BoardSim.SPIN_LEN, BoardSim.SPIN_HALF_T * 2.0), axis.angle())
+			var post := _circle_pts(p, 7.0, 12)
+			var post_body := _proj_poly(post)
+			post_body.append_array(_proj_poly(post, BoardSim.SPIN_H))
+			draw_colored_polygon(Geometry2D.convex_hull(post_body), Color(Color("6b6b80"), alpha))
+			var body := _proj_poly(blade, BoardSim.SPIN_H * 0.4)
+			body.append_array(_proj_poly(blade, BoardSim.SPIN_H))
+			draw_colored_polygon(Geometry2D.convex_hull(body), Color(Color("7b5cd6"), alpha))
+			draw_colored_polygon(_proj_poly(blade, BoardSim.SPIN_H), Color(Color("b39dff"), alpha))
+			draw_line(_proj(p - axis * 0.9, BoardSim.SPIN_H), _proj(p + axis * 0.9, BoardSim.SPIN_H), tint, 2.0)
+			draw_colored_polygon(_proj_poly(_circle_pts(p, 8.0, 12), BoardSim.SPIN_H + 2.0), Color(Color("e0e0ff"), alpha))
+		"trampoline":
+			var rim := _circle_pts(p, BoardSim.TRAMP_R, 24)
+			var frame := _proj_poly(rim)
+			frame.append_array(_proj_poly(rim, 6.0))
+			draw_colored_polygon(Geometry2D.convex_hull(frame), Color(Color("3a3a48"), alpha))
+			draw_colored_polygon(_proj_poly(rim, 6.0), Color(Color("ff5fa2"), alpha))
+			draw_colored_polygon(_proj_poly(_circle_pts(p, BoardSim.TRAMP_R * 0.7, 24), 6.0), Color(Color("ffd1e6"), alpha))
+			var ring := _proj_poly(rim, 6.0)
+			ring.append(ring[0])
+			draw_polyline(ring, tint, 2.0)
 
 
 ## Flat 2D icon for the gimmick cards in the side panel.
@@ -783,13 +832,17 @@ func _draw_gimmick_icon(type: String, c: Vector2) -> void:
 		"wall":
 			var axis := Vector2(1, -1).normalized() * 30.0
 			draw_line(c - axis, c + axis, Color("e8e8e8"), 8.0)
-		"booster":
-			draw_colored_polygon(_rot_rect(c, Vector2(30, 52), 0.0), Color(Color("2ec4b6"), 0.8))
-			for k in 2:
-				var tip := c + Vector2(0, -14 + k * 16)
-				draw_colored_polygon(PackedVector2Array([tip, tip + Vector2(-8, 10), tip + Vector2(8, 10)]), Color.WHITE)
-		"mud":
-			draw_colored_polygon(_rot_rect(c, Vector2(56, 40), 0.0), Color("7a5230"))
+		"spinner":
+			var axis := Vector2(1, -0.35).normalized() * 30.0
+			draw_line(c - axis, c + axis, Color("b39dff"), 9.0)
+			draw_circle(c, 7, Color("e0e0ff"))
+			draw_arc(c, 34, -0.6, 0.6, 10, Color(1, 1, 1, 0.6), 2.0)
+			draw_arc(c, 34, PI - 0.6, PI + 0.6, 10, Color(1, 1, 1, 0.6), 2.0)
+		"trampoline":
+			draw_circle(c, 24, Color("ff5fa2"))
+			draw_circle(c, 16, Color("ffd1e6"))
+			draw_line(c + Vector2(0, -6), c + Vector2(0, -30), Color.WHITE, 2.0)
+			draw_colored_polygon(PackedVector2Array([c + Vector2(0, -36), c + Vector2(-6, -26), c + Vector2(6, -26)]), Color.WHITE)
 
 
 func _outline(pts: PackedVector2Array, col: Color) -> void:
@@ -821,7 +874,7 @@ func _draw_panels() -> void:
 
 	# right: rules
 	var rules := "ルール\n" \
-		+ "・引っ張って離すとボールがポンポン跳ねていく\n" \
+		+ "・引っ張って離すとボールを台に叩きつけて投げる。ポンポン跳ねて、マスの真ん中のカップに着地するとスポッと入る\n" \
 		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
 		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \

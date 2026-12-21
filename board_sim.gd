@@ -1,45 +1,57 @@
 class_name BoardSim
 extends RefCounted
-## Deterministic ball physics for the board, with height: balls fly, hop and roll.
+## Deterministic ball physics for the board, with height: balls fly, bounce and roll.
 ## Positions are top-down (x, y) on the table plus a height z above it.
 ## The live game, the aim preview and the CPU all step this same code at a fixed DT,
 ## so a simulated shot plays out exactly like the real one. No drawing here.
+##
+## A shot is slammed down from hand height: it hits the table near the launch spot,
+## bounces up high like a ping-pong ball and keeps bouncing. Each cell has a cup in
+## its middle: a bounce that lands inside a free cup drops the ball in ("スポッ").
 
 const DT := 1.0 / 120.0
 const BALL_R := 14.0
 
+# the throw
+const LAUNCH_H := 60.0           # the ball starts in the hand, this high above the table
+const SLAM_SPEED := 1500.0        # thrown down at this speed, so the first bounce is big
+
+# bouncing
+const GRAVITY := 3000.0
+const HOP_E := 0.72              # share of the fall speed a bounce sends back up
+const LANDING_KEEP := 0.82       # share of forward speed kept on each bounce
+const MIN_HOP_VZ := 260.0        # bounces slower than this stop; the ball rolls from there
+
+# cups: a bounce landing within CUP_R of a free cell's center drops in
+const CUP_R := 28.0
+
 # rolling on the table
 const FRICTION := 900.0          # px/s^2 of slowdown while rolling
 const STOP_SPEED := 12.0
-const WALL_E := 0.8              # bounciness of the table rails and walls
+const WALL_E := 0.8              # bounciness of the near rail and walls
 const BALL_E := 0.9              # bounciness between balls
 
-# settling into a cell: below POCKET_SPEED, a ball on the grid is pulled to its cell's center
+# a slow rolling ball on the grid is pulled into its cell's cup
 const POCKET_SPEED := 160.0
 const POCKET_K := 90.0
 const POCKET_DAMP := 16.0
 const POCKET_SNAP := 3.0         # close enough to the center to snap and stop
 
-# flying and hopping
-const GRAVITY := 8400.0
-const LOFT_BASE := 500.0         # a shot's upward speed = LOFT_BASE + forward speed * LOFT,
-const LOFT := 0.85               # so even a soft shot pops up visibly
-const HOP_E := 0.7               # share of the fall speed a landing bounces back up
-const LANDING_KEEP := 0.72       # share of forward speed kept on each landing (lower = hops more in place)
-const MIN_HOP_VZ := 100.0        # landings slower than this stop hopping
-
-# gimmicks
+# gimmicks; balls flying higher than a gimmick's height pass over it
 const BUMPER_R := 22.0
-const BUMPER_H := 24.0           # balls flying higher than this pass over
-const BUMPER_KICK := 420.0       # minimum speed a bumper sends a ball away at
-const BUMPER_POP := 140.0        # bumpers also knock the ball a little into the air
+const BUMPER_H := 70.0
+const BUMPER_KICK := 520.0       # minimum speed a bumper sends a ball away at
+const BUMPER_POP := 420.0        # and how hard it pops the ball up
 const WALL_LEN := 96.0
 const WALL_HALF_T := 4.0
-const WALL_H := 26.0
-const BOOSTER_SIZE := Vector2(40, 70)   # x: width, y: length along its arrow
-const BOOSTER_ACCEL := 1700.0
-const MUD_SIZE := Vector2(80, 56)
-const MUD_FRICTION := 1500.0     # extra slowdown inside mud
+const WALL_H := 60.0
+const SPIN_LEN := 120.0          # tip to tip
+const SPIN_HALF_T := 5.0
+const SPIN_H := 50.0
+const SPIN_SPEED := 2.4          # rad/s; the blades turn while balls are moving
+const SPIN_POP := 300.0
+const TRAMP_R := 30.0
+const TRAMP_VZ := 1100.0         # a ball landing on a trampoline is launched up at least this fast
 
 const BINGO_MULT := 3
 
@@ -59,8 +71,11 @@ var vel := PackedVector2Array()
 var z := PackedFloat32Array()    # height of the ball's bottom above the table
 var vz := PackedFloat32Array()
 var team := PackedInt32Array()
-## Each gimmick: {"type": "bumper"|"wall"|"booster"|"mud", "pos": Vector2, "rot": float, "team": int}
+## Each gimmick: {"type": "bumper"|"wall"|"spinner"|"trampoline", "pos": Vector2, "rot": float, "team": int}
 var gimmicks: Array[Dictionary] = []
+var time := 0.0                  # sim clock; spinner angles depend on it
+## Where balls dropped into cups since the caller last cleared this (for effects).
+var captures := PackedVector2Array()
 
 
 func _init(p_table := Rect2(), p_grid_origin := Vector2.ZERO, p_cell := 80.0, p_cols := 5, p_rows := 5) -> void:
@@ -79,21 +94,22 @@ func copy() -> BoardSim:
 	s.vz = vz.duplicate()
 	s.team = team.duplicate()
 	s.gimmicks = gimmicks  # gimmicks never change during a simulation, so sharing is safe
+	s.time = time
 	return s
 
 
-## Upward speed for a shot with this forward velocity.
-static func loft_for(v: Vector2) -> float:
-	return LOFT_BASE + v.length() * LOFT
-
-
-func add_ball(p: Vector2, v: Vector2, t: int, p_vz := 0.0) -> int:
+func add_ball(p: Vector2, v: Vector2, t: int, p_z := 0.0, p_vz := 0.0) -> int:
 	pos.append(p)
 	vel.append(v)
-	z.append(0.0)
+	z.append(p_z)
 	vz.append(p_vz)
 	team.append(t)
 	return pos.size() - 1
+
+
+## A thrown ball: from hand height, slammed down while moving forward at v.
+func add_shot(p: Vector2, v: Vector2, t: int) -> int:
+	return add_ball(p, v, t, LAUNCH_H, -SLAM_SPEED)
 
 
 func remove_ball(i: int) -> void:
@@ -123,6 +139,10 @@ func is_out(p: Vector2) -> bool:
 	return not table.has_point(p)
 
 
+func spinner_angle(g: Dictionary, at_time: float) -> float:
+	return g.rot + SPIN_SPEED * at_time
+
+
 func simulate_until_rest(max_time: float) -> void:
 	var t := 0.0
 	while t < max_time and not is_at_rest():
@@ -134,36 +154,38 @@ func simulate_until_rest(max_time: float) -> void:
 func step() -> void:
 	var n := pos.size()
 	for i in n:
-		if not _moving(i) and not _on_booster(pos[i]):
+		if not _moving(i):
 			continue
-		var r := _advance(pos[i], vel[i], z[i], vz[i], i)
+		var r := _advance(pos[i], vel[i], z[i], vz[i], i, time)
 		pos[i] = r[0]
 		vel[i] = r[1]
 		z[i] = r[2]
 		vz[i] = r[3]
+		if r.size() > 4:
+			captures.append(r[0])
 	for i in n:
 		for j in range(i + 1, n):
 			if not _moving(i) and not _moving(j):
 				continue  # two resting balls never need checking
 			_collide_pair(i, j)
+	time += DT
 
 
-## Path of one new ball for the aim preview, as Vector3(x, y, height).
-## Other balls are treated as stops: the path ends where it would first touch one.
-## Returns {"points": PackedVector3Array, "landings": PackedVector3Array}.
-func trace(start: Vector2, v: Vector2, p_vz: float, max_bounces: int, max_time := 3.0) -> Dictionary:
-	var pts := PackedVector3Array([Vector3(start.x, start.y, 0.0)])
-	var landings := PackedVector3Array()
+## Path of a new shot for the aim preview, as Vector3(x, y, height).
+## Stops after max_landings touchdowns, when it drops into a cup, goes out, or touches a ball.
+## Returns {"points": PackedVector3Array, "landings": PackedVector3Array, "out": bool, "cup": bool}.
+func trace(start: Vector2, v: Vector2, max_landings: int, max_time := 4.0) -> Dictionary:
 	var p := start
-	var h := 0.0
-	var hv := p_vz
-	var bounces := 0
+	var h := LAUNCH_H
+	var hv := -SLAM_SPEED
+	var pts := PackedVector3Array([Vector3(p.x, p.y, h)])
+	var landings := PackedVector3Array()
 	var t := 0.0
 	var n := 0
+	var result := {"points": pts, "landings": landings, "out": false, "cup": false}
 	while t < max_time and (v != Vector2.ZERO or h > 0.0 or hv != 0.0):
-		var before := v
-		var was_flying := h > 0.0
-		var r := _advance(p, v, h, hv)
+		var was_flying := h > 0.0 or hv < 0.0
+		var r := _advance(p, v, h, hv, -1, time + t)
 		p = r[0]
 		v = r[1]
 		h = r[2]
@@ -173,20 +195,24 @@ func trace(start: Vector2, v: Vector2, p_vz: float, max_bounces: int, max_time :
 		var here := Vector3(p.x, p.y, h)
 		if is_out(p):
 			pts.append(here)
-			return {"points": pts, "landings": landings, "out": true}
+			result.out = true
+			return result
+		if r.size() > 4:
+			pts.append(here)
+			landings.append(here)
+			result.cup = true
+			return result
 		if h < BALL_R * 2.0 and _touches_ball(p):
 			break
 		if was_flying and h == 0.0:
-			landings.append(here)
-		if _bounced(before, v):
 			pts.append(here)
-			bounces += 1
-			if bounces > max_bounces:
-				return {"points": pts, "landings": landings, "out": false}
-		elif n % 3 == 0:
+			landings.append(here)
+			if landings.size() >= max_landings:
+				return result
+		elif n % 2 == 0:
 			pts.append(here)
 	pts.append(Vector3(p.x, p.y, h))
-	return {"points": pts, "landings": landings, "out": false}
+	return result
 
 
 func cell_of(p: Vector2) -> Vector2i:
@@ -281,50 +307,54 @@ func _moving(i: int) -> bool:
 	return vel[i] != Vector2.ZERO or z[i] > 0.0 or vz[i] != 0.0
 
 
-## One DT step for a single ball. Returns [pos, vel, z, vz].
-## idx is the ball's own index (-1 for a ball that is not on the board yet, like the aim preview).
-func _advance(p: Vector2, v: Vector2, h: float, hv: float, idx := -1) -> Array:
+## One DT step for a single ball. Returns [pos, vel, z, vz], with a 5th element (true)
+## when the ball just dropped into a cup.
+## idx is the ball's own index (-1 for a ball not on the board yet, like the aim preview).
+func _advance(p: Vector2, v: Vector2, h: float, hv: float, idx: int, now: float) -> Array:
 	if is_out(p):
 		# over the edge: nothing below, it just falls
 		hv -= GRAVITY * DT
 		return [p + v * DT, v, h + hv * DT, hv]
-	if h > 0.0 or hv > 0.0:
+
+	if h > 0.0 or hv > 0.0 or hv < 0.0:
 		# in the air: only gravity, until it lands
 		hv -= GRAVITY * DT
 		h += hv * DT
+		p += v * DT
 		if h <= 0.0:
 			h = 0.0
-			hv = -hv * HOP_E if -hv > MIN_HOP_VZ else 0.0
+			var c := cell_of(p)
+			if _on_trampoline(p):
+				hv = maxf(-hv * HOP_E, TRAMP_VZ)
+			elif c.x >= 0 and p.distance_to(cell_center(c)) < CUP_R and not _cell_taken(c, idx):
+				return [cell_center(c), Vector2.ZERO, 0.0, 0.0, true]  # スポッ
+			else:
+				hv = -hv * HOP_E if -hv > MIN_HOP_VZ else 0.0
 			v *= LANDING_KEEP
-		p += v * DT
-		return _collide_static(p, v, h, hv)
+		return _collide_static(p, v, h, hv, now)
 
-	var friction := FRICTION
-	for g in gimmicks:
-		if g.type == "booster" and _inside(p, g, BOOSTER_SIZE):
-			v += Vector2.UP.rotated(g.rot) * BOOSTER_ACCEL * DT
-		elif g.type == "mud" and _inside(p, g, MUD_SIZE):
-			friction += MUD_FRICTION
 	var speed := v.length()
+	if _on_trampoline(p) and speed > 60.0:
+		hv = TRAMP_VZ * 0.6  # rolling onto a trampoline still bounces you up
 	var c := cell_of(p)
 	# Only the ball that got to a cell first is pulled in. Without this, two balls in one
 	# cell are both pulled to the center, keep pushing each other and never stop;
 	# now the newcomer just rolls on, into a free cell or to a stop as a miss.
-	if c.x >= 0 and speed < POCKET_SPEED and not _cell_taken(c, p, idx):
+	if c.x >= 0 and speed < POCKET_SPEED and not _cell_taken(c, idx):
 		var center := cell_center(c)
 		v += ((center - p) * POCKET_K - v * POCKET_DAMP) * DT
 		if v.length() < STOP_SPEED and p.distance_to(center) < POCKET_SNAP:
-			return [center, Vector2.ZERO, 0.0, 0.0]
+			return [center, Vector2.ZERO, 0.0, 0.0, true]
 	elif speed > 0.0:
-		var ns := maxf(speed - friction * DT, 0.0)
+		var ns := maxf(speed - FRICTION * DT, 0.0)
 		if ns < STOP_SPEED:
-			return [p, Vector2.ZERO, 0.0, 0.0]
+			return [p, Vector2.ZERO, 0.0, hv]
 		v *= ns / speed
 	p += v * DT
-	return _collide_static(p, v, 0.0, 0.0)
+	return _collide_static(p, v, 0.0, hv, now)
 
 
-func _collide_static(p: Vector2, v: Vector2, h: float, hv: float) -> Array:
+func _collide_static(p: Vector2, v: Vector2, h: float, hv: float, now: float) -> Array:
 	# Only the near edge (behind the launch spot) has a rail. Over any other edge the
 	# ball goes out and falls (see is_out).
 	var hi_y := table.end.y - BALL_R
@@ -333,29 +363,55 @@ func _collide_static(p: Vector2, v: Vector2, h: float, hv: float) -> Array:
 		v.y = -absf(v.y) * WALL_E
 
 	for g in gimmicks:
-		if g.type == "bumper" and h < BUMPER_H:
-			var d: Vector2 = p - g.pos
-			var md := BALL_R + BUMPER_R
-			if d.length_squared() < md * md:
-				var nrm := d.normalized() if d.length_squared() > 0.0001 else Vector2.UP
-				p = g.pos + nrm * md
-				var vn := v.dot(nrm)
-				v = v - nrm * vn + nrm * maxf(absf(vn), BUMPER_KICK)
-				hv = maxf(hv, BUMPER_POP)
-		elif g.type == "wall" and h < WALL_H:
-			var axis := Vector2.RIGHT.rotated(g.rot) * (WALL_LEN * 0.5)
-			var a: Vector2 = g.pos - axis
-			var b: Vector2 = g.pos + axis
-			var q := Geometry2D.get_closest_point_to_segment(p, a, b)
-			var d := p - q
-			var md := BALL_R + WALL_HALF_T
-			if d.length_squared() < md * md:
-				var nrm := d.normalized() if d.length_squared() > 0.0001 else Vector2.UP.rotated(g.rot)
-				p = q + nrm * md
-				var vn := v.dot(nrm)
-				if vn < 0.0:
-					v -= nrm * vn * (1.0 + WALL_E)
+		match g.type:
+			"bumper":
+				if h >= BUMPER_H:
+					continue
+				var d: Vector2 = p - g.pos
+				var md := BALL_R + BUMPER_R
+				if d.length_squared() < md * md:
+					var nrm := d.normalized() if d.length_squared() > 0.0001 else Vector2.UP
+					p = g.pos + nrm * md
+					var vn := v.dot(nrm)
+					v = v - nrm * vn + nrm * maxf(absf(vn), BUMPER_KICK)
+					hv = maxf(hv, BUMPER_POP)
+			"wall":
+				if h >= WALL_H:
+					continue
+				var axis := Vector2.RIGHT.rotated(g.rot) * (WALL_LEN * 0.5)
+				var r := _bar_hit(p, v, g.pos, axis, WALL_HALF_T, 0.0)
+				p = r[0]
+				v = r[1]
+			"spinner":
+				if h >= SPIN_H:
+					continue
+				var axis := Vector2.RIGHT.rotated(spinner_angle(g, now)) * (SPIN_LEN * 0.5)
+				var r := _bar_hit(p, v, g.pos, axis, SPIN_HALF_T, SPIN_SPEED)
+				if r[2]:
+					hv = maxf(hv, SPIN_POP)
+				p = r[0]
+				v = r[1]
 	return [p, v, h, hv]
+
+
+## Bounce off a bar from center-axis to center+axis that may be turning at omega rad/s
+## around center. Returns [pos, vel, hit].
+func _bar_hit(p: Vector2, v: Vector2, center: Vector2, axis: Vector2, half_t: float, omega: float) -> Array:
+	var q := Geometry2D.get_closest_point_to_segment(p, center - axis, center + axis)
+	var d := p - q
+	var md := BALL_R + half_t
+	if d.length_squared() >= md * md:
+		return [p, v, false]
+	var nrm := d.normalized() if d.length_squared() > 0.0001 else axis.orthogonal().normalized()
+	p = q + nrm * md
+	# the bar's own surface speed at the contact point (zero for a fixed wall)
+	var r := q - center
+	var surf := Vector2(-r.y, r.x) * omega
+	var rel := v - surf
+	var vn := rel.dot(nrm)
+	if vn < 0.0:
+		rel -= nrm * vn * (1.0 + WALL_E)
+	return [p, rel + surf, true]
 
 
 func _collide_pair(i: int, j: int) -> void:
@@ -386,7 +442,7 @@ func _collide_pair(i: int, j: int) -> void:
 
 
 ## True if an older ball (lower index) is in cell c. idx -1 means "newer than every ball".
-func _cell_taken(c: Vector2i, _p: Vector2, idx: int) -> bool:
+func _cell_taken(c: Vector2i, idx: int) -> bool:
 	var older := pos.size() if idx < 0 else idx
 	for j in older:
 		if cell_of(pos[j]) == c:
@@ -394,14 +450,9 @@ func _cell_taken(c: Vector2i, _p: Vector2, idx: int) -> bool:
 	return false
 
 
-func _inside(p: Vector2, g: Dictionary, size: Vector2) -> bool:
-	var local: Vector2 = (p - g.pos).rotated(-g.rot)
-	return absf(local.x) <= size.x * 0.5 and absf(local.y) <= size.y * 0.5
-
-
-func _on_booster(p: Vector2) -> bool:
+func _on_trampoline(p: Vector2) -> bool:
 	for g in gimmicks:
-		if g.type == "booster" and _inside(p, g, BOOSTER_SIZE):
+		if g.type == "trampoline" and p.distance_squared_to(g.pos) < TRAMP_R * TRAMP_R:
 			return true
 	return false
 
@@ -412,9 +463,3 @@ func _touches_ball(p: Vector2) -> bool:
 		if p.distance_squared_to(q) < min_d2:
 			return true
 	return false
-
-
-func _bounced(before: Vector2, after: Vector2) -> bool:
-	if before.length() < POCKET_SPEED or after == Vector2.ZERO:
-		return false
-	return before.normalized().dot(after.normalized()) < 0.95

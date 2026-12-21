@@ -20,9 +20,16 @@ The owner develops solo and talks in Japanese.
   rail), stopped off the grid = short, in a cell an older ball holds = overlap.
   Balls are stored oldest first; only the oldest ball in a cell is pulled into it, so a
   newcomer rolls on. (Pulling both made them push each other forever.)
-- F1 toggles the full predicted path while aiming (debug). Normal play shows only the arrow.
-- To tune hops, a scratch script measuring peak height / hop count / settle time per power
-  on an empty board is quick to write against `BoardSim` and run with `-s`.
+- Shots are slammed down from hand height (`LAUNCH_H`, `SLAM_SPEED`) and bounce like a
+  ping-pong ball. Each cell has a cup (`CUP_R`): a bounce landing in a free cup drops in.
+- Gimmicks: bumper, wall, spinner (turns with the sim clock `time`, only while balls move),
+  trampoline. They can be placed on the grid or the field (`PLACE_AREA`). Balls fly over
+  anything lower than they are.
+- Aiming shows the path up to the 2nd touchdown; F1 (debug) shows all of it.
+- To tune physics, write a scratch script against `BoardSim` and run it with `-s`:
+  e.g. 300 random shots on an empty board -> cup / out / short rates, average settle time,
+  bounce height and which row each power reaches. Targets so far: ~65% cup on an empty
+  board, settle ~1-2 s.
 - Tuning values are constants at the top of each file.
 
 ## Testing
