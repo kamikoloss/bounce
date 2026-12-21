@@ -16,8 +16,13 @@ The owner develops solo and talks in Japanese.
 - The table is drawn in perspective (`_proj` / `_unproject`, camera constants `PITCH_DEG`,
   `CAM_DIST`), but all game logic uses flat table coordinates plus a height `z`.
   Mouse input is converted with `_unproject` into `mouse_w` before the logic sees it.
-- Only the ball nearest a cell's center is pulled into it; a second ball in that cell rolls
-  to a stop and counts as a miss. (Pulling both made them push each other forever.)
+- Misses (`BoardSim.MISS_*`): over the far/side edge = out (falls; only the near edge has a
+  rail), stopped off the grid = short, in a cell an older ball holds = overlap.
+  Balls are stored oldest first; only the oldest ball in a cell is pulled into it, so a
+  newcomer rolls on. (Pulling both made them push each other forever.)
+- F1 toggles the full predicted path while aiming (debug). Normal play shows only the arrow.
+- To tune hops, a scratch script measuring peak height / hop count / settle time per power
+  on an empty board is quick to write against `BoardSim` and run with `-s`.
 - Tuning values are constants at the top of each file.
 
 ## Testing

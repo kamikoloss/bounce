@@ -21,11 +21,12 @@ const POCKET_DAMP := 16.0
 const POCKET_SNAP := 3.0         # close enough to the center to snap and stop
 
 # flying and hopping
-const GRAVITY := 2600.0
-const LOFT := 0.6                # a shot's upward speed = its forward speed * LOFT
-const HOP_E := 0.45              # share of the fall speed a landing bounces back up
-const LANDING_KEEP := 0.85       # share of forward speed kept on each landing
-const MIN_HOP_VZ := 60.0         # landings slower than this stop hopping
+const GRAVITY := 8400.0
+const LOFT_BASE := 500.0         # a shot's upward speed = LOFT_BASE + forward speed * LOFT,
+const LOFT := 0.85               # so even a soft shot pops up visibly
+const HOP_E := 0.7               # share of the fall speed a landing bounces back up
+const LANDING_KEEP := 0.72       # share of forward speed kept on each landing (lower = hops more in place)
+const MIN_HOP_VZ := 100.0        # landings slower than this stop hopping
 
 # gimmicks
 const BUMPER_R := 22.0
@@ -41,6 +42,11 @@ const MUD_SIZE := Vector2(80, 56)
 const MUD_FRICTION := 1500.0     # extra slowdown inside mud
 
 const BINGO_MULT := 3
+
+# falling off the table (its far and side edges are open; the near edge has a rail)
+const FALL_DEPTH := 300.0        # a falling ball counts as gone once this far below the table
+
+enum { MISS_OUT, MISS_SHORT, MISS_OVERLAP }
 
 var table: Rect2
 var grid_origin: Vector2
@@ -78,7 +84,7 @@ func copy() -> BoardSim:
 
 ## Upward speed for a shot with this forward velocity.
 static func loft_for(v: Vector2) -> float:
-	return v.length() * LOFT
+	return LOFT_BASE + v.length() * LOFT
 
 
 func add_ball(p: Vector2, v: Vector2, t: int, p_vz := 0.0) -> int:
@@ -108,8 +114,13 @@ func is_at_rest() -> bool:
 func freeze() -> void:
 	for i in pos.size():
 		vel[i] = Vector2.ZERO
-		z[i] = 0.0
+		z[i] = -FALL_DEPTH if is_out(pos[i]) else 0.0
 		vz[i] = 0.0
+
+
+## Off the table: the ball has gone over the far or side edge and is falling.
+func is_out(p: Vector2) -> bool:
+	return not table.has_point(p)
 
 
 func simulate_until_rest(max_time: float) -> void:
@@ -160,6 +171,9 @@ func trace(start: Vector2, v: Vector2, p_vz: float, max_bounces: int, max_time :
 		t += DT
 		n += 1
 		var here := Vector3(p.x, p.y, h)
+		if is_out(p):
+			pts.append(here)
+			return {"points": pts, "landings": landings, "out": true}
 		if h < BALL_R * 2.0 and _touches_ball(p):
 			break
 		if was_flying and h == 0.0:
@@ -168,11 +182,11 @@ func trace(start: Vector2, v: Vector2, p_vz: float, max_bounces: int, max_time :
 			pts.append(here)
 			bounces += 1
 			if bounces > max_bounces:
-				return {"points": pts, "landings": landings}
+				return {"points": pts, "landings": landings, "out": false}
 		elif n % 3 == 0:
 			pts.append(here)
 	pts.append(Vector3(p.x, p.y, h))
-	return {"points": pts, "landings": landings}
+	return {"points": pts, "landings": landings, "out": false}
 
 
 func cell_of(p: Vector2) -> Vector2i:
@@ -187,7 +201,11 @@ func cell_center(c: Vector2i) -> Vector2:
 
 
 ## Which team owns each cell (-1 = empty), which ball sits there, and which balls missed.
-## A ball misses when it rests off the grid, or shares a cell with a ball nearer its center.
+## "reasons" maps each missed ball to why:
+##   MISS_OUT     went over the edge of the table
+##   MISS_SHORT   stopped on the table but not on the grid
+##   MISS_OVERLAP stopped in a cell an older ball already holds (first come keeps it)
+## Balls are stored oldest first, so a lower index means it was there earlier.
 func occupancy() -> Dictionary:
 	var grid := []
 	grid.resize(cols * rows)
@@ -196,26 +214,27 @@ func occupancy() -> Dictionary:
 	ball.resize(cols * rows)
 	ball.fill(-1)
 	var misses: Array[int] = []
+	var reasons := {}
 	for i in pos.size():
+		if is_out(pos[i]):
+			misses.append(i)
+			reasons[i] = MISS_OUT
+			continue
 		var c := cell_of(pos[i])
 		if c.x < 0:
 			misses.append(i)
+			reasons[i] = MISS_SHORT
 			continue
 		var k := c.y * cols + c.x
-		var other: int = ball[k]
-		if other == -1:
+		if ball[k] == -1:
 			ball[k] = i
-			continue
-		var center := cell_center(c)
-		if pos[i].distance_squared_to(center) < pos[other].distance_squared_to(center):
-			ball[k] = i
-			misses.append(other)
 		else:
 			misses.append(i)
+			reasons[i] = MISS_OVERLAP
 	for k in ball.size():
 		if ball[k] >= 0:
 			grid[k] = team[ball[k]]
-	return {"grid": grid, "ball": ball, "misses": misses}
+	return {"grid": grid, "ball": ball, "misses": misses, "reasons": reasons}
 
 
 ## Score for team t: every horizontal or vertical run of 2+ of its balls is worth
@@ -257,12 +276,18 @@ static func score_team(grid: Array, values: Array, w: int, h: int, t: int) -> Di
 # --- internals ---------------------------------------------------------------
 
 func _moving(i: int) -> bool:
+	if is_out(pos[i]):
+		return z[i] > -FALL_DEPTH  # still falling
 	return vel[i] != Vector2.ZERO or z[i] > 0.0 or vz[i] != 0.0
 
 
 ## One DT step for a single ball. Returns [pos, vel, z, vz].
 ## idx is the ball's own index (-1 for a ball that is not on the board yet, like the aim preview).
 func _advance(p: Vector2, v: Vector2, h: float, hv: float, idx := -1) -> Array:
+	if is_out(p):
+		# over the edge: nothing below, it just falls
+		hv -= GRAVITY * DT
+		return [p + v * DT, v, h + hv * DT, hv]
 	if h > 0.0 or hv > 0.0:
 		# in the air: only gravity, until it lands
 		hv -= GRAVITY * DT
@@ -282,9 +307,9 @@ func _advance(p: Vector2, v: Vector2, h: float, hv: float, idx := -1) -> Array:
 			friction += MUD_FRICTION
 	var speed := v.length()
 	var c := cell_of(p)
-	# Only the ball nearest a cell's center is pulled in. Without this, two balls in one
+	# Only the ball that got to a cell first is pulled in. Without this, two balls in one
 	# cell are both pulled to the center, keep pushing each other and never stop;
-	# now the second one just rolls to a stop and counts as a miss.
+	# now the newcomer just rolls on, into a free cell or to a stop as a miss.
 	if c.x >= 0 and speed < POCKET_SPEED and not _cell_taken(c, p, idx):
 		var center := cell_center(c)
 		v += ((center - p) * POCKET_K - v * POCKET_DAMP) * DT
@@ -300,20 +325,11 @@ func _advance(p: Vector2, v: Vector2, h: float, hv: float, idx := -1) -> Array:
 
 
 func _collide_static(p: Vector2, v: Vector2, h: float, hv: float) -> Array:
-	# the table rails are tall: they always bounce the ball back
-	var lo := table.position + Vector2(BALL_R, BALL_R)
-	var hi := table.end - Vector2(BALL_R, BALL_R)
-	if p.x < lo.x:
-		p.x = lo.x
-		v.x = absf(v.x) * WALL_E
-	elif p.x > hi.x:
-		p.x = hi.x
-		v.x = -absf(v.x) * WALL_E
-	if p.y < lo.y:
-		p.y = lo.y
-		v.y = absf(v.y) * WALL_E
-	elif p.y > hi.y:
-		p.y = hi.y
+	# Only the near edge (behind the launch spot) has a rail. Over any other edge the
+	# ball goes out and falls (see is_out).
+	var hi_y := table.end.y - BALL_R
+	if p.y > hi_y:
+		p.y = hi_y
 		v.y = -absf(v.y) * WALL_E
 
 	for g in gimmicks:
@@ -345,6 +361,8 @@ func _collide_static(p: Vector2, v: Vector2, h: float, hv: float) -> Array:
 func _collide_pair(i: int, j: int) -> void:
 	if absf(z[i] - z[j]) >= BALL_R * 2.0:
 		return  # one flies over the other
+	if is_out(pos[i]) or is_out(pos[j]):
+		return
 	var d := pos[j] - pos[i]
 	var min_d := BALL_R * 2.0
 	var dist2 := d.length_squared()
@@ -367,12 +385,11 @@ func _collide_pair(i: int, j: int) -> void:
 		vel[j] = nrm * (STOP_SPEED + 1.0)
 
 
-## True if another ball in cell c sits at least as close to its center as point p.
-func _cell_taken(c: Vector2i, p: Vector2, idx: int) -> bool:
-	var center := cell_center(c)
-	var mine := p.distance_squared_to(center)
-	for j in pos.size():
-		if j != idx and cell_of(pos[j]) == c and pos[j].distance_squared_to(center) <= mine:
+## True if an older ball (lower index) is in cell c. idx -1 means "newer than every ball".
+func _cell_taken(c: Vector2i, _p: Vector2, idx: int) -> bool:
+	var older := pos.size() if idx < 0 else idx
+	for j in older:
+		if cell_of(pos[j]) == c:
 			return true
 	return false
 

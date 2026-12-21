@@ -21,12 +21,12 @@ const TEAM_NAME := ["あなた", "CPU"]
 const TEAM_COLOR := [Color("ff6b5b"), Color("4aa8ff")]
 
 const SCREEN := Vector2(1280, 720)
-const TABLE := Rect2(420, 20, 440, 680)
+const TABLE := Rect2(440, 40, 400, 660)    # far and side edges line up with the grid: past them is out
 const GRID_ORIGIN := Vector2(440, 40)
 const CELL := 80.0
 const COLS := 5
 const ROWS := 5
-const FIELD := Rect2(430, 456, 420, 150)   # where gimmicks may be placed
+const FIELD := Rect2(450, 456, 380, 150)   # where gimmicks may be placed
 const LAUNCH := Vector2(640, 652)
 
 const MAX_DRAG := 150.0
@@ -39,6 +39,7 @@ const MAX_ROLL_TIME := 5.0                 # a shot is cut off after this, to ke
 const PITCH_DEG := 55.0                    # 90 = straight down, lower = flatter view
 const CAM_DIST := 1100.0                   # farther = weaker perspective
 const VIEW_RECT := Rect2(404, 8, 472, 704)  # where the table is drawn on screen
+const TABLE_THICKNESS := 30.0
 
 const ROUNDS := 3
 const SHOTS_PER_ROUND := 2
@@ -51,6 +52,12 @@ const GIMMICK_DESC := {
 	"mud": "上を通るボールを減速させる",
 }
 const CHOICES := 3
+const MISS_TEXT := {
+	BoardSim.MISS_OUT: "場外",
+	BoardSim.MISS_SHORT: "とどかず",
+	BoardSim.MISS_OVERLAP: "かぶり",
+}
+const MISS_MARK_MSEC := 2500     # how long a miss marker stays on the table
 const GIMMICK_SPACING := 60.0
 
 const MISS_GIFT_VALUE := 5.0     # how much the CPU fears handing over a free placement
@@ -78,6 +85,8 @@ var mouse := Vector2.ZERO                  # on screen
 var mouse_w := Vector2.ZERO                # the table point under the mouse
 var preview := PackedVector3Array()        # predicted path: x, y, height
 var landings := PackedVector3Array()       # where the predicted path touches down
+var show_path := false                     # debug: F1 shows the full predicted path while aiming
+var miss_marks := []                       # [{pos, team, reason, time}] for the last shot's misses
 
 var choices: Array = []
 var selected := 0
@@ -114,6 +123,7 @@ func new_game() -> void:
 	shots_taken = 0
 	dragging = false
 	_clear_preview()
+	miss_marks.clear()
 	round_i = 0
 	start_round()
 
@@ -166,6 +176,7 @@ func _launch(v: Vector2, t: int) -> void:
 	shots_left[t] -= 1
 	shots_taken += 1
 	roll_time = 0.0
+	miss_marks.clear()
 	_clear_preview()
 	message = ""
 	state = State.ROLLING
@@ -195,10 +206,17 @@ func _resolve() -> void:
 	misses.sort()
 	misses.reverse()  # remove from the back so earlier indices stay valid
 	var notes := []
+	miss_marks.clear()
 	for i in misses:
 		var loser: int = sim.team[i]
+		var reason: int = occ.reasons[i]
 		gift_queue.append(1 - loser)
-		notes.append("%sのボールがはずれた → %sにボーナス配置！" % [TEAM_NAME[loser], TEAM_NAME[1 - loser]])
+		notes.append("%sのボールが%s → %sにボーナス配置！" % [TEAM_NAME[loser], MISS_TEXT[reason], TEAM_NAME[1 - loser]])
+		# leave a marker where it missed; a ball that fell is marked where it left the table
+		var at := sim.pos[i]
+		if reason == BoardSim.MISS_OUT:
+			at = Vector2(clampf(at.x, TABLE.position.x + 12, TABLE.end.x - 12), clampf(at.y, TABLE.position.y + 12, TABLE.end.y - 12))
+		miss_marks.append({"pos": at, "team": loser, "reason": reason, "time": Time.get_ticks_msec()})
 		sim.remove_ball(i)
 	for i in sim.pos.size():
 		sim.pos[i] = sim.cell_center(sim.cell_of(sim.pos[i]))
@@ -382,6 +400,11 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and event.keycode == KEY_R:
 		new_game()
 		return
+	if event is InputEventKey and event.pressed and event.keycode == KEY_F1:
+		show_path = not show_path
+		if dragging:
+			_update_preview()
+		return
 	if event is InputEventMouseMotion and dragging:
 		_update_preview()
 		return
@@ -436,8 +459,8 @@ func _shot_velocity(pull: Vector2) -> Vector2:
 
 func _update_preview() -> void:
 	var pull := drag_start_w - mouse_w
-	if pull.length() < MIN_DRAG:
-		_clear_preview()
+	if pull.length() < MIN_DRAG or not show_path:
+		_clear_preview()  # normal play shows only the aim arrow
 		return
 	var v := _shot_velocity(pull)
 	var r := sim.trace(LAUNCH, v, BoardSim.loft_for(v), PREVIEW_BOUNCES)
@@ -528,6 +551,11 @@ func _process(_delta: float) -> void:
 
 func _draw() -> void:
 	draw_rect(Rect2(Vector2.ZERO, SCREEN), Color("1d1f27"))
+	# balls that went over the edge fall below the table, so draw them before it
+	for i in sim.pos.size():
+		if sim.is_out(sim.pos[i]):
+			var fade := clampf(1.0 + sim.z[i] / BoardSim.FALL_DEPTH, 0.0, 1.0)
+			_draw_ball(sim.pos[i], sim.z[i], sim.team[i], fade)
 	_draw_table()
 	_draw_grid()
 	_draw_lines()
@@ -549,6 +577,8 @@ func _draw() -> void:
 	# shadows, then tall things from far to near so nearer ones cover farther ones
 	var items := []
 	for i in sim.pos.size():
+		if sim.is_out(sim.pos[i]):
+			continue
 		_draw_shadow(sim.pos[i], sim.z[i])
 		items.append({"y": sim.pos[i].y, "ball": i})
 	for g in sim.gimmicks:
@@ -573,7 +603,10 @@ func _draw() -> void:
 
 	if state == State.AIM and dragging:
 		_draw_aim_air()
+	_draw_miss_marks()
 	_draw_panels()
+	if show_path:
+		_text("DEBUG: 軌道表示 ON（F1 で切り替え）", Vector2(VIEW_RECT.position.x, 20), 15, Color("ffe066"))
 	if state == State.OVER:
 		var box := Rect2(VIEW_RECT.position.x - 10, 290, VIEW_RECT.size.x + 20, 130)
 		draw_rect(box, Color(0, 0, 0, 0.8))
@@ -581,14 +614,43 @@ func _draw() -> void:
 
 
 func _draw_table() -> void:
+	# A thick slab floating over nothing: its open edges are where balls fall off.
 	var top := _rot_rect(TABLE.get_center(), TABLE.size, 0.0)
-	# rails: the table's near edge drawn as a raised band, then the felt
-	var rim := _rot_rect(TABLE.get_center(), TABLE.size + Vector2(24, 24), 0.0)
-	draw_colored_polygon(_proj_poly(rim, -18.0), Color("143528"))
-	draw_colored_polygon(_proj_poly(rim), Color("5b3a22"))
+	var body := _proj_poly(top)
+	body.append_array(_proj_poly(top, -TABLE_THICKNESS))
+	draw_colored_polygon(Geometry2D.convex_hull(body), Color("173f2d"))
 	draw_colored_polygon(_proj_poly(top), Color("24563f"))
+	_outline(_proj_poly(top), Color("8fd3b0"))
+	# the only rail: along the near edge, behind the launch spot
+	var rail := _rot_rect(Vector2(TABLE.get_center().x, TABLE.end.y - 4), Vector2(TABLE.size.x, 8), 0.0)
+	var rail_body := _proj_poly(rail)
+	rail_body.append_array(_proj_poly(rail, 14.0))
+	draw_colored_polygon(Geometry2D.convex_hull(rail_body), Color("5b3a22"))
+	draw_colored_polygon(_proj_poly(rail, 14.0), Color("8a5a35"))
 	draw_colored_polygon(_proj_poly(_rot_rect(FIELD.get_center(), FIELD.size, 0.0)), Color(1, 1, 1, 0.05))
 	draw_colored_polygon(_proj_poly(_circle_pts(LAUNCH, BoardSim.BALL_R + 7)), Color(1, 1, 1, 0.12))
+
+
+## A red X and the reason where each ball of the last shot missed; fades out.
+func _draw_miss_marks() -> void:
+	var now := Time.get_ticks_msec()
+	for m in miss_marks:
+		var age: float = (now - m.time) / float(MISS_MARK_MSEC)
+		if age >= 1.0:
+			continue
+		var a := 1.0 - age * age
+		var p: Vector2 = m.pos
+		if m.reason != BoardSim.MISS_OUT:
+			_draw_ball(p, 0.0, m.team, 0.45 * a)  # the ball itself is already removed
+		var c := _proj(p, BoardSim.BALL_R)
+		var s := 12.0 * _px(p)
+		var red := Color(1, 0.25, 0.2, a)
+		draw_line(c + Vector2(-s, -s), c + Vector2(s, s), red, 4.0)
+		draw_line(c + Vector2(-s, s), c + Vector2(s, -s), red, 4.0)
+		var label: String = MISS_TEXT[m.reason] + "！"
+		var rise := age * 20.0
+		draw_string_outline(font, c + Vector2(-30, -s - 8 - rise), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, 6, Color(0, 0, 0, a))
+		_text(label, c + Vector2(-30, -s - 8 - rise), 22, Color(1, 0.9, 0.4, a))
 
 
 func _draw_grid() -> void:
@@ -759,13 +821,14 @@ func _draw_panels() -> void:
 
 	# right: rules
 	var rules := "ルール\n" \
-		+ "・引っ張って離すとボールが飛ぶ。黄色い輪が着地点\n" \
+		+ "・引っ張って離すとボールがポンポン跳ねていく\n" \
+		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
 		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \
-		+ "・マスに入らなかったボールは消えて、相手が好きな空きマスにボールを置ける\n" \
+		+ "・はずれたボールは消えて、相手が好きな空きマスにボールを置ける\n" \
 		+ "・相手のボールを弾き出すのもアリ。高く跳ねたボールはギミックやボールを飛び越える\n" \
 		+ "・毎ラウンド、お互いギミックを 1 つずつ置く\n" \
-		+ "・R キーでやり直し"
+		+ "・R キーでやり直し / F1 で軌道表示（デバッグ）"
 	draw_multiline_string(font, Vector2(892, 280), rules, HORIZONTAL_ALIGNMENT_LEFT, 360, 16, -1, Color(1, 1, 1, 0.75))
 
 
