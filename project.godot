@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="bounce"
-run/main_scene="res://main.tscn"
+run/main_scene="res://main3d.tscn"
 config/features=PackedStringArray("4.8", "GL Compatibility")
 
 [display]
@@ -24,3 +24,7 @@ window/stretch/mode="canvas_items"
 
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
+
+[physics]
+
+3d/physics_engine="Jolt Physics"

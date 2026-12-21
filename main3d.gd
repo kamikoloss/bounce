@@ -1,0 +1,1494 @@
+extends Node3D
+## bounce 3D — the same game as main.gd, with real 3D physics (RigidBody3D, Jolt).
+##
+## Pull back and release: the ball is thrown forward and DOWN from the hand, hits the
+## floor in front, then bounces high like a ping-pong ball toward the 5x5 grid far away.
+## Every cell is a shallow dish with a cup in the middle; balls rattle in and settle.
+## Every horizontal or vertical line of 2+ of your balls scores the sum of its cells;
+## a full row or column is a BINGO (x3). A miss gives the opponent a free placement.
+##
+## Run with `-- --autoplay` to have the CPU play both sides (headless testing);
+## add `--realtime` for normal pacing. `-- --calib` prints how far each power reaches.
+## `-- --autoplay --realtime --shots <dir>` saves screenshots (needs a window).
+##
+## World: meters, x right, y up, z toward the player. The hand is near z = +1,
+## the grid is far away at negative z.
+
+## WAIT = between steps (showing a result). Only WAIT may move on to the next turn,
+## so exactly one chain of turns is ever running.
+enum State { PLACE, AIM, CPU_THINK, ROLLING, WAIT, GIFT, OVER }
+
+const PLAYER := 0
+const CPU := 1
+const TEAM_NAME := ["あなた", "CPU"]
+const TEAM_COLOR := [Color("ff6b5b"), Color("4aa8ff")]
+
+# --- table geometry (meters) -------------------------------------------------
+const BALL_R := 0.12
+const CELL := 1.0
+const COLS := 5
+const ROWS := 5
+const GRID_X0 := -2.5            # left edge of the grid
+const GRID_Z0 := -11.0           # far edge of the grid (and of the table)
+const GRID_Z1 := GRID_Z0 + ROWS * CELL   # near edge of the grid
+const TABLE_HALF_W := 3.5        # the table is wider than the grid: room for bounces and gimmicks
+const TABLE_NEAR := 1.8          # near edge, behind the hand; the only edge with a rail
+const TABLE_THICK := 0.3
+const RAIL_H := 0.15
+const HAND := Vector3(0.0, 1.0, 1.0)
+
+# cups: each cell is a shallow dish (DISH_R, DISH_D) with a cup (CUP_R, CUP_D) in its middle
+const CUP_R := 0.25
+const CUP_D := 0.22
+const DISH_R := 0.47
+const DISH_D := 0.07
+const CUP_SEGMENTS := 32
+
+# --- physics -----------------------------------------------------------------
+# Bounce adds up between two bodies (ball + surface, clamped to 1), so the ball's own share
+# is small and each surface sets how lively it is.
+const PHYSICS_HZ := 120
+const BALL_MASS := 0.1
+const BALL_BOUNCE := 0.3
+const BALL_LINEAR_DAMP := 0.05   # air drag
+const BALL_ANGULAR_DAMP := 0.2
+const ROLL_DECEL := 0.7          # m/s^2 of rolling resistance while touching something (see _track_balls)
+const FIELD_BOUNCE := 0.52       # + ball = ~0.82: ping-pong hops on the open floor
+const FIELD_FRICTION := 0.15     # low, so a bounce keeps most of the forward speed
+const GRID_BOUNCE := 0.0         # the grid is duller, so balls lose energy and drop into cups
+const GRID_FRICTION := 0.6
+const SLAM_SPEED := 5.0          # thrown down at this speed, so the first bounce is near and big
+const MIN_SPEED := 2.0           # forward speed at 0% power
+const MAX_SPEED := 8.5           # and at 100%
+const OUT_Y := -1.5              # below this, a ball has fallen off the table
+const REST_SPEED := 0.06
+const REST_SPIN := 0.8
+const REST_TIME := 0.5           # everything slower than REST_* for this long = the shot is over
+const MAX_ROLL_TIME := 12.0      # a shot is cut off after this, to keep the tempo
+
+# --- gimmicks ----------------------------------------------------------------
+const BUMPER_R := 0.28
+const BUMPER_H := 0.7
+const BUMPER_KICK := 4.5         # minimum speed a bumper sends a ball away at
+const BUMPER_POP := 3.0          # and how hard it pops it up
+const WALL_LEN := 1.4
+const WALL_T := 0.12
+const WALL_H := 0.45
+const SPIN_LEN := 1.8            # tip to tip
+const SPIN_SPEED := 3.5          # rad/s, only while balls are moving
+const SPIN_POP := 2.2
+const TRAMP_R := 0.45
+const TRAMP_H := 0.1
+const TRAMP_VY := 6.0            # a ball touching a trampoline is launched up at least this fast
+const RAMP_SIZE := Vector3(1.0, 0.38, 0.9)  # length (along its facing), height, width
+const GIMMICK_TYPES := ["bumper", "wall", "spinner", "trampoline", "ramp"]
+const GIMMICK_NAME := {"bumper": "バンパー", "wall": "かべ", "spinner": "回転羽", "trampoline": "ぽんぽこ台", "ramp": "ジャンプ台"}
+const GIMMICK_DESC := {
+	"bumper": "当たると勢いよく弾いて跳ね上げる",
+	"wall": "ボールを反射する。回転できる",
+	"spinner": "ボールが動く間ぐるぐる回って打ち返す",
+	"trampoline": "乗ったボールを高く跳ね上げる",
+	"ramp": "転がってきたボールを飛ばす。向きを変えられる",
+}
+const PLACE_MIN := Vector2(-TABLE_HALF_W + 0.35, GRID_Z0 + 0.35)  # gimmicks go anywhere on the grid
+const PLACE_MAX := Vector2(TABLE_HALF_W - 0.35, -2.8)              # or the floor, but clear of the first bounce
+const GIMMICK_SPACING := 1.0
+const CHOICES := 3
+
+# --- rules -------------------------------------------------------------------
+const ROUNDS := 3
+const SHOTS_PER_ROUND := 2
+enum { MISS_OUT, MISS_SHORT, MISS_OVERLAP, MISS_NOBOUNCE }
+const MISS_TEXT := {MISS_OUT: "場外", MISS_SHORT: "とどかず", MISS_OVERLAP: "かぶり", MISS_NOBOUNCE: "ノーバウンド"}
+const MISS_MARK_MSEC := 2500
+const POP_MSEC := 700
+
+# --- aiming ------------------------------------------------------------------
+const MAX_DRAG := 2.2            # meters of pull on the floor = 100%
+const MIN_DRAG := 0.12
+const PANEL_W := 330.0          # side panels; the table is seen between them
+
+# --- CPU ---------------------------------------------------------------------
+const CPU_AIM_ERROR_DEG := 2.0
+const CPU_POWER_ERROR := 0.03
+const CPU_MIN_THINK_SEC := 0.8
+const CPU_SHOW_AIM_SEC := 0.7    # the CPU shows its aim arrow this long before throwing
+const MISS_GIFT_VALUE := 5.0
+## Where a straight shot ends up, from --calib runs: [power, distance from the hand along
+## the throw]. The CPU interpolates this to pick a power for a target distance.
+const CALIB := [
+	[0.12, 7.4], [0.3, 8.0], [0.4, 8.5], [0.55, 9.2], [0.7, 9.8], [0.8, 10.5], [0.87, 11.0],
+]
+
+var values: Array = []
+var state := State.PLACE
+var game_id := 0                 # bumps on restart so stale coroutines stop
+var round_i := 0
+var turn_order: Array[int] = []
+var turn_i := 0
+var current_team := PLAYER
+var shots_left := [0, 0]
+var scores := [0, 0]
+var lines := [[], []]
+var gift_queue: Array[int] = []
+var message := ""
+
+## Every ball on the table, oldest first (the oldest ball in a cell keeps it):
+## {"body": RigidBody3D, "team": int, "bounced": bool, "out": bool, "cup": Vector2i, "out_at": Vector3}
+var balls: Array[Dictionary] = []
+## Every gimmick: {"type": String, "team": int, "node": Node3D, "pos": Vector2 (x, z), "rot": float}
+var gimmicks: Array[Dictionary] = []
+
+var dragging := false
+var drag_start_w := Vector2.ZERO           # floor point (x, z) where the drag started
+var mouse := Vector2.ZERO                  # on screen
+var mouse_w := Vector2.ZERO                # the floor point under the mouse (x, z)
+var aim_v := Vector3.ZERO                  # the shot being aimed (player drag, or the CPU's choice)
+var aim_power := 0.0
+var show_debug := false                    # F1: show a rough guess of the next bounces too
+var miss_marks := []                       # [{pos: Vector3, team, reason, time}]
+var pops := []                             # [{pos: Vector3, time}] where balls just dropped into cups
+
+var choices: Array = []
+var selected := 0
+var ghost_rot := 0.0
+var ghost: Node3D
+var ghost_type := ""
+
+var roll_time := 0.0
+var rest_time := 0.0
+var autoplay := false
+var realtime := false
+var calib := false
+var mousebot := false                      # --mousebot: plays your side with fake mouse events (tests input)
+var shot_dir := ""                         # --shots <dir>: save screenshots there
+var shot_n := 0
+var shots_taken := 0
+var font: Font
+
+var camera: Camera3D
+var hud: Control
+var hand_ball: MeshInstance3D
+var ball_mesh: SphereMesh
+var team_mats: Array[StandardMaterial3D] = []
+var cell_labels: Array[Label3D] = []
+var grid_mesh_inst: MeshInstance3D
+var grid_body: StaticBody3D
+
+
+func _ready() -> void:
+	var args := OS.get_cmdline_user_args()
+	autoplay = "--autoplay" in args
+	realtime = "--realtime" in args
+	calib = "--calib" in args
+	mousebot = "--mousebot" in args
+	var si := args.find("--shots")
+	if si >= 0 and si + 1 < args.size():
+		shot_dir = args[si + 1]
+		DirAccess.make_dir_recursive_absolute(shot_dir)
+	Engine.physics_ticks_per_second = PHYSICS_HZ
+	Engine.max_physics_steps_per_frame = 16
+	if (autoplay and not realtime) or calib:
+		Engine.time_scale = 6.0      # same physics steps, just more of them per real second
+		Engine.max_physics_steps_per_frame = 64
+	var sf := SystemFont.new()
+	sf.font_names = PackedStringArray(["Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans CJK JP", "sans-serif"])
+	font = sf
+	randomize()
+	_build_world()
+	if calib:
+		_run_calibration()
+		return
+	new_game()
+	if mousebot:
+		_run_mousebot()
+
+
+func new_game() -> void:
+	game_id += 1
+	for b in balls:
+		b.body.queue_free()
+	balls.clear()
+	for g in gimmicks:
+		g.node.queue_free()
+	gimmicks.clear()
+	values.clear()
+	for i in COLS * ROWS:
+		values.append([1, 1, 1, 2, 2, 3].pick_random())
+	_paint_grid()
+	scores = [0, 0]
+	lines = [[], []]
+	shots_left = [ROUNDS * SHOTS_PER_ROUND, ROUNDS * SHOTS_PER_ROUND]
+	gift_queue.clear()
+	shots_taken = 0
+	dragging = false
+	aim_v = Vector3.ZERO
+	miss_marks.clear()
+	pops.clear()
+	round_i = 0
+	start_round()
+
+
+func start_round() -> void:
+	var first := round_i % 2  # sides take turns going first
+	turn_order.clear()
+	for k in SHOTS_PER_ROUND:
+		turn_order.append(first)
+		turn_order.append(1 - first)
+	turn_i = -1
+	choices = GIMMICK_TYPES.duplicate()
+	choices.shuffle()
+	choices.resize(CHOICES)
+	selected = 0
+	if autoplay:
+		_cpu_place(PLAYER)
+		_cpu_place(CPU)
+		state = State.WAIT
+		next_turn()
+		return
+	state = State.PLACE
+	_set_ghost(choices[selected])
+	message = "ラウンド %d：ギミックを 1 つ選んで、床かマスの上に置こう。\n右クリック / ホイールで回転。" % (round_i + 1)
+
+
+func next_turn() -> void:
+	if state != State.WAIT:
+		push_error("next_turn() called in state %s; ignored" % State.keys()[state])
+		return
+	turn_i += 1
+	if turn_i >= turn_order.size():
+		round_i += 1
+		if round_i >= ROUNDS:
+			_game_over()
+		else:
+			start_round()
+		return
+	current_team = turn_order[turn_i]
+	if current_team == PLAYER and not autoplay:
+		state = State.AIM
+		message = "あなたの番。ドラッグで引っ張って、離すと投げる！\n矢印の先で 1 回バウンドするよ"
+	else:
+		_cpu_turn(current_team)
+
+
+# --- turn flow ---------------------------------------------------------------
+
+func _launch(v: Vector3, t: int) -> void:
+	_spawn_ball(HAND, v, t, false)
+	shots_left[t] -= 1
+	shots_taken += 1
+	roll_time = 0.0
+	rest_time = 0.0
+	miss_marks.clear()
+	aim_v = Vector3.ZERO
+	message = ""
+	state = State.ROLLING
+
+
+func _spawn_ball(p: Vector3, v: Vector3, t: int, bounced: bool) -> Dictionary:
+	var body := RigidBody3D.new()
+	body.mass = BALL_MASS
+	body.continuous_cd = true
+	body.linear_damp = BALL_LINEAR_DAMP
+	body.angular_damp = BALL_ANGULAR_DAMP
+	body.contact_monitor = true
+	body.max_contacts_reported = 4
+	var mat := PhysicsMaterial.new()
+	mat.bounce = BALL_BOUNCE
+	mat.friction = 1.0
+	body.physics_material_override = mat
+	var cs := CollisionShape3D.new()
+	var sp := SphereShape3D.new()
+	sp.radius = BALL_R
+	cs.shape = sp
+	body.add_child(cs)
+	var mi := MeshInstance3D.new()
+	mi.mesh = ball_mesh
+	mi.material_override = team_mats[t]
+	body.add_child(mi)
+	add_child(body)
+	body.global_position = p
+	body.linear_velocity = v
+	var b := {"body": body, "team": t, "bounced": bounced, "out": false, "cup": Vector2i(-1, -1), "out_at": Vector3.ZERO}
+	body.body_entered.connect(_on_ball_hit.bind(b))
+	balls.append(b)
+	return b
+
+
+## Contact effects: gimmicks kick the ball, and touching the floor counts as the bounce
+## a ball needs before a cup counts.
+func _on_ball_hit(other: Node, b: Dictionary) -> void:
+	var body: RigidBody3D = b.body
+	if not is_instance_valid(body):
+		return
+	if other.has_meta("floor"):
+		b.bounced = true
+		return
+	if not other.has_meta("gimmick"):
+		return
+	var v := body.linear_velocity
+	match String(other.get_meta("gimmick")):
+		"bumper":
+			var d := body.global_position - (other as Node3D).global_position
+			d.y = 0.0
+			var n := d.normalized() if d.length() > 0.001 else Vector3.BACK
+			var vn := v.dot(n)
+			v = v - n * vn + n * maxf(absf(vn), BUMPER_KICK)
+			v.y = maxf(v.y, BUMPER_POP)
+		"trampoline":
+			v.y = maxf(absf(v.y), TRAMP_VY)
+		"spinner":
+			v.y = maxf(v.y, SPIN_POP)
+		_:
+			return
+	body.linear_velocity = v
+
+
+func _physics_process(delta: float) -> void:
+	if state == State.ROLLING or calib:
+		for g in gimmicks:
+			if g.type == "spinner":
+				(g.node as Node3D).rotate_y(SPIN_SPEED * delta)
+	if state != State.ROLLING:
+		return
+	roll_time += delta
+	if _track_balls(delta) or roll_time > MAX_ROLL_TIME:
+		if roll_time > MAX_ROLL_TIME:
+			for b in balls:
+				var body: RigidBody3D = b.body
+				if not b.out and body.linear_velocity.length() > REST_SPEED:
+					_log("  still moving at cutoff: %s v=%s" % [body.global_position, body.linear_velocity])
+		_resolve()
+
+
+## Follows every ball: falling off, dropping into cups. Returns true once all are at rest.
+func _track_balls(delta: float) -> bool:
+	var moving := false
+	for b in balls:
+		var body: RigidBody3D = b.body
+		if b.out:
+			continue
+		var p := body.global_position
+		# Rolling resistance: Jolt has none, so a sphere would roll forever. Slow the roll
+		# (and the spin with it, or friction would speed the ball back up).
+		if body.get_contact_count() > 0 and absf(body.linear_velocity.y) < 0.5:
+			var v := body.linear_velocity
+			var sp := Vector2(v.x, v.z).length()
+			if sp > 0.0:
+				var k := maxf(sp - ROLL_DECEL * delta, 0.0) / sp
+				body.linear_velocity = Vector3(v.x * k, v.y, v.z * k)
+				body.angular_velocity *= k
+		if p.y < OUT_Y:
+			b.out = true
+			body.freeze = true
+			body.visible = false
+			continue
+		if p.y < -0.2 and _cell_of(p).x < 0:
+			# below the table top and not in a cup: it went over the edge
+			if b.out_at == Vector3.ZERO:
+				b.out_at = Vector3(clampf(p.x, -TABLE_HALF_W + 0.15, TABLE_HALF_W - 0.15), 0.0, clampf(p.z, GRID_Z0 + 0.15, TABLE_NEAR - 0.15))
+		var c := _cup_of(p)
+		if c != b.cup:
+			b.cup = c
+			if c.x >= 0:
+				pops.append({"pos": _cell_center3(c), "time": Time.get_ticks_msec()})  # スポッ
+		if p.y > -0.5 and (body.linear_velocity.length() > REST_SPEED or body.angular_velocity.length() > REST_SPIN) and not body.sleeping:
+			moving = true
+	if moving or roll_time < 0.5:
+		rest_time = 0.0
+		return false
+	rest_time += delta
+	return rest_time >= REST_TIME
+
+
+func _resolve() -> void:
+	state = State.WAIT  # stop the physics loop from resolving this shot again
+	var occ := _occupancy()
+	var misses: Array = occ.misses.duplicate()
+	misses.sort()
+	misses.reverse()  # remove from the back so earlier indices stay valid
+	var notes := []
+	miss_marks.clear()
+	for i in misses:
+		var b: Dictionary = balls[i]
+		var loser: int = b.team
+		var reason: int = occ.reasons[i]
+		gift_queue.append(1 - loser)
+		notes.append("%sのボールが%s → %sにボーナス配置！" % [TEAM_NAME[loser], MISS_TEXT[reason], TEAM_NAME[1 - loser]])
+		var at: Vector3 = b.out_at if reason == MISS_OUT else (b.body as Node3D).global_position
+		miss_marks.append({"pos": at, "team": loser, "reason": reason, "time": Time.get_ticks_msec()})
+		(b.body as Node).queue_free()
+		balls.remove_at(i)
+	_update_scores()
+	message = "\n".join(notes)
+	_log("shot by %s (%.1fs) -> %s | score %d - %d" % [TEAM_NAME[current_team], roll_time, message if message else "in", scores[0], scores[1]])
+	_snap("resolve")
+	_process_gifts()
+
+
+func _process_gifts() -> void:
+	var id := game_id
+	while not gift_queue.is_empty():
+		var t: int = gift_queue.pop_front()
+		if _empty_cells().is_empty():
+			continue
+		if t == PLAYER and not autoplay:
+			state = State.GIFT
+			message += "\n光っている空きマスをクリックしてボールを置こう"
+			return  # _unhandled_input resumes this after the click
+		state = State.WAIT
+		message += "\n%sがボーナスのボールを置くよ..." % TEAM_NAME[t]
+		await _wait(0.8)
+		if id != game_id:
+			return
+		_place_gift(_best_gift_cell(t), t)
+	state = State.WAIT
+	await _wait(1.0)  # let the gift balls settle and the player see the board
+	if id != game_id:
+		return
+	_update_scores()
+	next_turn()
+
+
+func _place_gift(c: Vector2i, t: int) -> void:
+	# dropped into the cup from just above, so it settles there by itself
+	_spawn_ball(_cell_center3(c) + Vector3(0, 0.15, 0), Vector3.ZERO, t, true)
+	# count it right away, even before it has landed
+	var grid: Array = _occupancy().grid
+	grid[c.y * COLS + c.x] = t
+	for k in 2:
+		var r := BoardSim.score_team(grid, values, COLS, ROWS, k)
+		scores[k] = r.total
+		lines[k] = r.lines
+	_log("gift to %s at %s | score %d - %d" % [TEAM_NAME[t], c, scores[0], scores[1]])
+
+
+func _game_over() -> void:
+	state = State.OVER
+	var result := "引き分け"
+	if scores[PLAYER] > scores[CPU]:
+		result = "あなたの勝ち！"
+	elif scores[CPU] > scores[PLAYER]:
+		result = "CPU の勝ち…"
+	message = "%s  %d - %d\nR キーでもう一度" % [result, scores[PLAYER], scores[CPU]]
+	_log("GAME OVER " + message.replace("\n", " "))
+	_log("shots_left=%s shots_taken=%d" % [shots_left, shots_taken])
+	if shots_left != [0, 0]:
+		push_error("game ended with balls left: %s" % [shots_left])
+	_snap("over")
+	if autoplay or mousebot:
+		for n in get_children():
+			if n.has_meta("gimmick"):
+				_log("  node %s %s at %s visible=%s ghost=%s" % [n.get_class(), n.get_meta("gimmick"), n.position, n.visible, n == ghost])
+	if autoplay:
+		await _wait(0.5)
+		get_tree().quit()
+
+
+func _update_scores() -> void:
+	var grid: Array = _occupancy().grid
+	for t in 2:
+		var r := BoardSim.score_team(grid, values, COLS, ROWS, t)
+		scores[t] = r.total
+		lines[t] = r.lines
+
+
+## Which team owns each cell (-1 = empty) and which balls missed, with why:
+##   MISS_OUT       fell off the table
+##   MISS_SHORT     stopped on the table but not on the grid
+##   MISS_OVERLAP   stopped in a cell an older ball already holds (first come keeps it)
+##   MISS_NOBOUNCE  reached the grid without touching the floor first
+func _occupancy() -> Dictionary:
+	var grid := []
+	grid.resize(COLS * ROWS)
+	grid.fill(-1)
+	var holder := []
+	holder.resize(COLS * ROWS)
+	holder.fill(-1)
+	var misses: Array[int] = []
+	var reasons := {}
+	for i in balls.size():
+		var b: Dictionary = balls[i]
+		var p: Vector3 = (b.body as Node3D).global_position
+		if b.out or p.y < -0.5 or (b.out_at != Vector3.ZERO and _cell_of(p).x < 0):
+			misses.append(i)
+			reasons[i] = MISS_OUT
+			continue
+		var c := _cell_of(p)
+		if c.x < 0:
+			misses.append(i)
+			reasons[i] = MISS_SHORT
+			continue
+		if not b.bounced:
+			misses.append(i)
+			reasons[i] = MISS_NOBOUNCE
+			continue
+		var k := c.y * COLS + c.x
+		if holder[k] == -1:
+			holder[k] = i
+			grid[k] = b.team
+		else:
+			misses.append(i)
+			reasons[i] = MISS_OVERLAP
+	return {"grid": grid, "misses": misses, "reasons": reasons}
+
+
+func _empty_cells() -> Array[Vector2i]:
+	var grid: Array = _occupancy().grid
+	var out: Array[Vector2i] = []
+	for k in grid.size():
+		if grid[k] == -1:
+			out.append(Vector2i(k % COLS, k / COLS))
+	return out
+
+
+func _cell_of(p: Vector3) -> Vector2i:
+	var l := Vector2(p.x - GRID_X0, p.z - GRID_Z0) / CELL
+	if l.x < 0.0 or l.y < 0.0 or l.x >= COLS or l.y >= ROWS:
+		return Vector2i(-1, -1)
+	return Vector2i(int(l.x), int(l.y))
+
+
+## The cup a ball is sitting down in, if any.
+func _cup_of(p: Vector3) -> Vector2i:
+	var c := _cell_of(p)
+	if c.x < 0 or p.y > BALL_R - 0.08:
+		return Vector2i(-1, -1)
+	var cc := _cell_center3(c)
+	if Vector2(p.x - cc.x, p.z - cc.z).length() > CUP_R:
+		return Vector2i(-1, -1)
+	return c
+
+
+func _cell_center3(c: Vector2i) -> Vector3:
+	return Vector3(GRID_X0 + (c.x + 0.5) * CELL, 0.0, GRID_Z0 + (c.y + 0.5) * CELL)
+
+
+# --- CPU ---------------------------------------------------------------------
+# Real physics can't be replayed ahead of time, so the CPU picks a cell it wants, aims
+# straight at it and picks the power from a measured table (CALIB). Its hand shakes a bit.
+
+func _cpu_turn(t: int) -> void:
+	state = State.CPU_THINK
+	message = "%sの番：考え中..." % TEAM_NAME[t]
+	var id := game_id
+	await _wait(CPU_MIN_THINK_SEC)
+	if id != game_id:
+		return
+	var target := _cpu_pick_target(t)
+	var to := Vector2(_cell_center3(target).x - HAND.x, _cell_center3(target).z - HAND.z)
+	var power := _power_for_distance(to.length())
+	power = clampf(power + randf_range(-CPU_POWER_ERROR, CPU_POWER_ERROR), 0.0, 1.0)
+	var dir := to.normalized().rotated(deg_to_rad(randf_range(-CPU_AIM_ERROR_DEG, CPU_AIM_ERROR_DEG)))
+	aim_power = power
+	aim_v = _shot_velocity(dir, power)
+	_log("%s aims at %s with %d%%" % [TEAM_NAME[t], target, roundi(power * 100.0)])
+	message = "%sの番：%s を狙ってる！" % [TEAM_NAME[t], "%d列目" % (target.x + 1)]
+	_snap("cpu_aim")
+	await _wait(CPU_SHOW_AIM_SEC)
+	if id != game_id:
+		return
+	_launch(aim_v, t)
+	if shot_dir != "":
+		await _wait(0.7)
+		_snap("flight")
+
+
+func _cpu_pick_target(t: int) -> Vector2i:
+	var grid: Array = _occupancy().grid
+	var scored := []
+	for c in _empty_cells():
+		var g := grid.duplicate()
+		g[c.y * COLS + c.x] = t
+		var val := _board_value(g, t)
+		# gimmicks near the straight path make it risky
+		var a := Vector2(HAND.x, HAND.z)
+		var b := Vector2(_cell_center3(c).x, _cell_center3(c).z)
+		for gm in gimmicks:
+			var q := Geometry2D.get_closest_point_to_segment(gm.pos, a, b)
+			if q.distance_to(gm.pos) < 0.6 and gm.pos.distance_to(b) > 0.3:
+				val -= 1.5
+		# far cells need more power, and strong shots often fly off the far edge
+		val -= maxf(a.distance_to(b) - 7.5, 0.0) * 0.6
+		scored.append([val + randf() * 0.5, c])
+	if scored.is_empty():
+		return Vector2i(2, 2)
+	scored.sort_custom(func(x, y): return x[0] > y[0])
+	return scored[0][1]
+
+
+func _power_for_distance(d: float) -> float:
+	if d <= CALIB[0][1]:
+		return CALIB[0][0]
+	for i in range(1, CALIB.size()):
+		if d <= CALIB[i][1]:
+			var a: Array = CALIB[i - 1]
+			var b: Array = CALIB[i]
+			return lerpf(a[0], b[0], (d - a[1]) / (b[1] - a[1]))
+	return CALIB[-1][0]
+
+
+## Score lead plus a little credit for owning valuable cells (future lines).
+func _board_value(grid: Array, t: int) -> float:
+	var val := float(BoardSim.score_team(grid, values, COLS, ROWS, t).total)
+	val -= BoardSim.score_team(grid, values, COLS, ROWS, 1 - t).total
+	for k in grid.size():
+		if grid[k] == t:
+			val += values[k] * 0.3
+		elif grid[k] == 1 - t:
+			val -= values[k] * 0.3
+	return val
+
+
+func _best_gift_cell(t: int) -> Vector2i:
+	var grid: Array = _occupancy().grid
+	var best := -INF
+	var best_c := Vector2i.ZERO
+	for c in _empty_cells():
+		var g := grid.duplicate()
+		g[c.y * COLS + c.x] = t
+		var val := _board_value(g, t) + randf() * 0.01
+		if val > best:
+			best = val
+			best_c = c
+	return best_c
+
+
+func _cpu_place(t: int) -> void:
+	var type: String = choices.pick_random() if not choices.is_empty() else GIMMICK_TYPES.pick_random()
+	for attempt in 200:
+		var p := Vector2(randf_range(PLACE_MIN.x, PLACE_MAX.x), randf_range(PLACE_MIN.y, PLACE_MAX.y))
+		if _can_place(p):
+			_add_gimmick(type, p, randi_range(0, 7) * PI / 4.0, t)
+			return
+
+
+func _can_place(p: Vector2) -> bool:
+	if p.x < PLACE_MIN.x or p.x > PLACE_MAX.x or p.y < PLACE_MIN.y or p.y > PLACE_MAX.y:
+		return false
+	for g in gimmicks:
+		if p.distance_to(g.pos) < GIMMICK_SPACING:
+			return false
+	for b in balls:
+		var bp: Vector3 = (b.body as Node3D).global_position
+		if p.distance_to(Vector2(bp.x, bp.z)) < 0.45:
+			return false
+	return true
+
+
+func _add_gimmick(type: String, p: Vector2, rot: float, t: int) -> void:
+	var node := _make_gimmick(type, t, false)
+	# set before add_child: a sync_to_physics body (the spinner) ignores a later move
+	node.position = Vector3(p.x, 0.0, p.y)
+	node.rotation.y = rot
+	add_child(node)
+	gimmicks.append({"type": type, "team": t, "node": node, "pos": p, "rot": rot})
+	_log("%s placed %s at %s" % [TEAM_NAME[t], type, p])
+
+
+# --- input -------------------------------------------------------------------
+
+func _unhandled_input(event: InputEvent) -> void:
+	mouse = (event as InputEventMouse).position if event is InputEventMouse else get_viewport().get_mouse_position()
+	mouse_w = _floor_point(mouse)
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_R:
+			new_game()
+			return
+		if event.keycode == KEY_F1:
+			show_debug = not show_debug
+			return
+	if event is InputEventMouseMotion:
+		if dragging:
+			_update_aim()
+		return
+	if not event is InputEventMouseButton:
+		return
+	var mb := event as InputEventMouseButton
+	match state:
+		State.PLACE:
+			if not mb.pressed:
+				return
+			if mb.button_index == MOUSE_BUTTON_RIGHT or mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+				ghost_rot += PI / 4.0
+			elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+				ghost_rot -= PI / 4.0
+			elif mb.button_index == MOUSE_BUTTON_LEFT:
+				for i in choices.size():
+					if _card_rect(i).has_point(mouse):
+						selected = i
+						_set_ghost(choices[selected])
+						return
+				if _can_place(mouse_w):
+					_add_gimmick(choices[selected], mouse_w, ghost_rot, PLAYER)
+					_set_ghost("")
+					_cpu_place(CPU)
+					message = "CPU もギミックを置いた！"
+					state = State.WAIT
+					next_turn()
+		State.AIM:
+			if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+				dragging = true
+				drag_start_w = mouse_w
+				_update_aim()
+			elif mb.button_index == MOUSE_BUTTON_LEFT and dragging:
+				dragging = false
+				if aim_v != Vector3.ZERO:
+					_launch(aim_v, PLAYER)
+				aim_v = Vector3.ZERO
+			elif mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
+				dragging = false  # cancel the shot
+				aim_v = Vector3.ZERO
+		State.GIFT:
+			if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+				var c := _cell_of(Vector3(mouse_w.x, 0.0, mouse_w.y))
+				if c in _empty_cells():
+					state = State.WAIT
+					_place_gift(c, PLAYER)
+					_process_gifts()
+
+
+func _update_aim() -> void:
+	var pull := drag_start_w - mouse_w
+	if pull.length() < MIN_DRAG:
+		aim_v = Vector3.ZERO
+		return
+	aim_power = clampf(pull.length() / MAX_DRAG, 0.0, 1.0)
+	aim_v = _shot_velocity(pull.normalized(), aim_power)
+
+
+## dir is on the floor (x, z). Forward speed grows with power; the downward slam is fixed.
+func _shot_velocity(dir: Vector2, power: float) -> Vector3:
+	var h := dir * lerpf(MIN_SPEED, MAX_SPEED, power)
+	return Vector3(h.x, -SLAM_SPEED, h.y)
+
+
+## Where a ball thrown from the hand at v first touches the floor (plain ballistics).
+func _first_bounce(v: Vector3) -> Vector3:
+	var g := 9.8
+	var h := HAND.y - BALL_R
+	var t := (v.y + sqrt(v.y * v.y + 2.0 * g * h)) / g
+	return Vector3(HAND.x + v.x * t, 0.0, HAND.z + v.z * t)
+
+
+## The floor point (x, z) under a screen position.
+func _floor_point(s: Vector2) -> Vector2:
+	var o := camera.project_ray_origin(s)
+	var d := camera.project_ray_normal(s)
+	if d.y > -0.0001:
+		d.y = -0.0001
+	var p := o + d * (-o.y / d.y)
+	return Vector2(p.x, p.z)
+
+
+# --- world building ----------------------------------------------------------
+
+func _build_world() -> void:
+	var env := WorldEnvironment.new()
+	var e := Environment.new()
+	e.background_mode = Environment.BG_COLOR
+	e.background_color = Color("1d1f27")
+	e.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	e.ambient_light_color = Color("8090a8")
+	e.ambient_light_energy = 0.55
+	env.environment = e
+	add_child(env)
+
+	var sun := DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-62, -28, 0)
+	sun.light_energy = 1.1
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 30.0
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+	add_child(sun)
+
+	camera = Camera3D.new()
+	camera.fov = 42.0
+	camera.position = Vector3(0.0, 11.5, 6.2)
+	add_child(camera)
+	camera.look_at(Vector3(0.0, 0.0, -4.0))
+
+	ball_mesh = SphereMesh.new()
+	ball_mesh.radius = BALL_R
+	ball_mesh.height = BALL_R * 2.0
+	for t in 2:
+		var m := StandardMaterial3D.new()
+		m.albedo_color = TEAM_COLOR[t]
+		m.roughness = 0.35
+		team_mats.append(m)
+
+	# the floor between the hand and the grid: lively
+	var field_len := TABLE_NEAR - GRID_Z1
+	_add_slab(Vector3(0.0, -TABLE_THICK * 0.5, GRID_Z1 + field_len * 0.5), Vector3(TABLE_HALF_W * 2.0, TABLE_THICK, field_len), Color("24563f"), FIELD_BOUNCE, FIELD_FRICTION, true)
+	# strips beside the grid: dull like the grid, but no cells (stopping there is "short")
+	var side_w := TABLE_HALF_W - (-GRID_X0)
+	for s in [-1.0, 1.0]:
+		_add_slab(Vector3(s * (TABLE_HALF_W - side_w * 0.5), -TABLE_THICK * 0.5, GRID_Z0 + ROWS * CELL * 0.5), Vector3(side_w, TABLE_THICK, ROWS * CELL), Color("1f4a36"), GRID_BOUNCE, GRID_FRICTION, false)
+	# under the grid (looks only; the grid surface has its own collision)
+	var under := MeshInstance3D.new()
+	var ub := BoxMesh.new()
+	ub.size = Vector3(COLS * CELL, TABLE_THICK, ROWS * CELL)
+	under.mesh = ub
+	under.material_override = _mat(Color("173f2d"))
+	under.position = Vector3(GRID_X0 + COLS * CELL * 0.5, -CUP_D - 0.01 - TABLE_THICK * 0.5, GRID_Z0 + ROWS * CELL * 0.5)
+	add_child(under)
+	# the only rail, along the near edge behind the hand
+	var rail := StaticBody3D.new()
+	var rcs := CollisionShape3D.new()
+	var rbox := BoxShape3D.new()
+	rbox.size = Vector3(TABLE_HALF_W * 2.0, RAIL_H, 0.1)
+	rcs.shape = rbox
+	rail.add_child(rcs)
+	var rmi := MeshInstance3D.new()
+	var rmesh := BoxMesh.new()
+	rmesh.size = rbox.size
+	rmi.mesh = rmesh
+	rmi.material_override = _mat(Color("8a5a35"))
+	rail.add_child(rmi)
+	var rpm := PhysicsMaterial.new()
+	rpm.bounce = 0.5
+	rail.physics_material_override = rpm
+	rail.position = Vector3(0.0, RAIL_H * 0.5, TABLE_NEAR - 0.05)
+	add_child(rail)
+	# a mark on the floor under the hand
+	var spot := MeshInstance3D.new()
+	var sm := CylinderMesh.new()
+	sm.top_radius = 0.2
+	sm.bottom_radius = 0.2
+	sm.height = 0.004
+	spot.mesh = sm
+	spot.material_override = _mat(Color(1, 1, 1, 0.15), true)
+	spot.position = Vector3(HAND.x, 0.002, HAND.z)
+	add_child(spot)
+
+	_build_grid()
+
+	hand_ball = MeshInstance3D.new()
+	hand_ball.mesh = ball_mesh
+	hand_ball.position = HAND
+	hand_ball.visible = false
+	add_child(hand_ball)
+
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	hud = Control.new()
+	hud.set_anchors_preset(Control.PRESET_FULL_RECT)
+	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud.draw.connect(_draw_hud)
+	layer.add_child(hud)
+
+
+func _add_slab(center: Vector3, size: Vector3, col: Color, bounce: float, friction: float, is_floor: bool) -> void:
+	var body := StaticBody3D.new()
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = size
+	cs.shape = box
+	body.add_child(cs)
+	var mi := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = size
+	mi.mesh = bm
+	mi.material_override = _mat(col)
+	body.add_child(mi)
+	var pm := PhysicsMaterial.new()
+	pm.bounce = bounce
+	pm.friction = friction
+	body.physics_material_override = pm
+	if is_floor:
+		body.set_meta("floor", true)
+	body.position = center
+	add_child(body)
+
+
+## The 5x5 grid: one mesh of dishes with cups, used for both drawing and collision.
+func _build_grid() -> void:
+	grid_body = StaticBody3D.new()
+	var pm := PhysicsMaterial.new()
+	pm.bounce = GRID_BOUNCE
+	pm.friction = GRID_FRICTION
+	grid_body.physics_material_override = pm
+	add_child(grid_body)
+	grid_mesh_inst = MeshInstance3D.new()
+	var m := StandardMaterial3D.new()
+	m.vertex_color_use_as_albedo = true
+	m.roughness = 0.8
+	grid_mesh_inst.material_override = m
+	grid_body.add_child(grid_mesh_inst)
+	for y in ROWS:
+		for x in COLS:
+			var l := Label3D.new()
+			l.font = font
+			l.font_size = 96
+			l.pixel_size = 0.005
+			l.modulate = Color(0, 0, 0, 0.6)
+			l.outline_size = 0
+			l.rotation_degrees = Vector3(-90, 0, 0)
+			l.position = Vector3(GRID_X0 + x * CELL + 0.17, 0.003, GRID_Z0 + y * CELL + 0.17)
+			add_child(l)
+			cell_labels.append(l)
+
+
+## (Re)build the grid mesh with each cell colored by its value. Collision follows the mesh.
+func _paint_grid() -> void:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for y in ROWS:
+		for x in COLS:
+			var v: int = values[y * COLS + x]
+			var col := Color("357a59").lerp(Color("e8c15a"), (v - 1) * 0.35)
+			_add_cell(st, _cell_center3(Vector2i(x, y)), col)
+			cell_labels[y * COLS + x].text = str(v)
+	var mesh := st.commit()
+	grid_mesh_inst.mesh = mesh
+	for c in grid_body.get_children():
+		if c is CollisionShape3D:
+			c.queue_free()
+	var cs := CollisionShape3D.new()
+	var shape := mesh.create_trimesh_shape()
+	shape.backface_collision = true
+	cs.shape = shape
+	grid_body.add_child(cs)
+
+
+func _dish_h(r: float) -> float:
+	if r >= DISH_R:
+		return 0.0
+	var k := r / DISH_R
+	return -DISH_D * (1.0 - k * k)
+
+
+## One cell, built in rings around its center: cup floor, cup wall, dish, then out to
+## the square edge of the cell.
+func _add_cell(st: SurfaceTool, c: Vector3, col: Color) -> void:
+	var cup_col := col.darkened(0.55)
+	var top := _dish_h(CUP_R)
+	# rings: [radius, height, normal kind, color]; kind 0 = surface, 1 = wall (faces the center)
+	var rings := [
+		[0.0, -CUP_D, 0, cup_col],
+		[CUP_R * 0.6, -CUP_D + 0.012, 0, cup_col],
+		[CUP_R, -CUP_D + 0.035, 0, cup_col],
+		[CUP_R, -CUP_D + 0.035, 1, cup_col],
+		[CUP_R, top, 1, cup_col],
+		[CUP_R, top, 0, col],
+	]
+	for k in range(1, 5):
+		var r := CUP_R + (DISH_R - CUP_R) * k / 4.0
+		rings.append([r, _dish_h(r), 0, col])
+	rings.append([-1.0, 0.0, 0, col])  # -1 = the square edge of the cell
+	for i in CUP_SEGMENTS:
+		var a0 := TAU * i / CUP_SEGMENTS
+		var a1 := TAU * (i + 1) / CUP_SEGMENTS
+		for j in range(rings.size() - 1):
+			var ra: Array = rings[j]
+			var rb: Array = rings[j + 1]
+			if ra[2] != rb[2] and not (ra[2] == 1 and rb[2] == 1):
+				continue  # a seam between a floor and a wall: same place, nothing to fill
+			var p00 := _ring_pt(c, ra, a0)
+			var p01 := _ring_pt(c, ra, a1)
+			var p10 := _ring_pt(c, rb, a0)
+			var p11 := _ring_pt(c, rb, a1)
+			var n00 := _ring_n(ra, a0)
+			var n01 := _ring_n(ra, a1)
+			var n10 := _ring_n(rb, a0)
+			var n11 := _ring_n(rb, a1)
+			var ca: Color = ra[3]
+			var cb: Color = rb[3]
+			if ra[0] == 0.0:
+				_tri(st, [p00, p11, p10], [n00, n11, n10], [ca, cb, cb])
+			else:
+				_tri(st, [p00, p01, p11], [n00, n01, n11], [ca, ca, cb])
+				_tri(st, [p00, p11, p10], [n00, n11, n10], [ca, cb, cb])
+
+
+func _ring_pt(c: Vector3, ring: Array, a: float) -> Vector3:
+	var dir := Vector3(cos(a), 0.0, sin(a))
+	var r: float = ring[0]
+	if r < 0.0:
+		r = 0.5 * CELL / maxf(absf(dir.x), absf(dir.z))
+	return c + dir * r + Vector3(0.0, ring[1], 0.0)
+
+
+func _ring_n(ring: Array, a: float) -> Vector3:
+	var dir := Vector3(cos(a), 0.0, sin(a))
+	if ring[2] == 1:
+		return -dir
+	var r: float = ring[0]
+	var slope := 0.0
+	if r > 0.0 and r < CUP_R + 0.001 and ring[1] < -CUP_D + 0.05:
+		slope = 0.12   # cup floor rises a little toward the wall
+	elif r > CUP_R - 0.001 and r < DISH_R:
+		slope = 2.0 * DISH_D * r / (DISH_R * DISH_R)
+	return Vector3(-dir.x * slope, 1.0, -dir.z * slope).normalized()
+
+
+## Adds a triangle facing the way its normals point (Godot's front faces are clockwise).
+func _tri(st: SurfaceTool, p: Array, n: Array, cols: Array) -> void:
+	var want: Vector3 = n[0] + n[1] + n[2]
+	var order := [0, 1, 2]
+	if (p[1] - p[0]).cross(p[2] - p[0]).dot(want) > 0.0:
+		order = [0, 2, 1]
+	for i in order:
+		st.set_color(cols[i])
+		st.set_normal(n[i])
+		st.add_vertex(p[i])
+
+
+func _mat(col: Color, transparent := false) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = col
+	m.roughness = 0.7
+	if transparent or col.a < 1.0:
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	return m
+
+
+## A gimmick body with its look and collision. ghost = see-through and no collision,
+## for the placement preview.
+func _make_gimmick(type: String, team: int, is_ghost: bool) -> Node3D:
+	var body: Node3D
+	if is_ghost:
+		body = Node3D.new()
+	elif type == "spinner":
+		var ab := AnimatableBody3D.new()
+		ab.sync_to_physics = true
+		body = ab
+	else:
+		body = StaticBody3D.new()
+	body.set_meta("gimmick", type)
+	var a := 0.45 if is_ghost else 1.0
+	var tint := Color(TEAM_COLOR[team], a)
+	var bounce := 0.5
+	match type:
+		"bumper":
+			bounce = 0.6
+			_part(body, _cyl(BUMPER_R, BUMPER_H), Vector3(0, BUMPER_H * 0.5, 0), Color(Color("ff9f1c"), a), is_ghost)
+			_part(body, _cyl(BUMPER_R * 0.6, 0.02, false), Vector3(0, BUMPER_H + 0.01, 0), Color(Color("ffd166"), a), true)
+			_part(body, _cyl(BUMPER_R + 0.02, 0.06, false), Vector3(0, BUMPER_H - 0.06, 0), tint, true)
+		"wall":
+			bounce = 0.5
+			_part(body, _box(Vector3(WALL_LEN, WALL_H, WALL_T)), Vector3(0, WALL_H * 0.5, 0), Color(Color("d8d8d8"), a), is_ghost)
+			_part(body, _box(Vector3(WALL_LEN * 0.9, 0.03, WALL_T + 0.02), false), Vector3(0, WALL_H, 0), tint, true)
+		"spinner":
+			bounce = 0.5
+			_part(body, _cyl(0.08, 0.45), Vector3(0, 0.225, 0), Color(Color("6b6b80"), a), is_ghost)
+			_part(body, _box(Vector3(SPIN_LEN, 0.24, 0.1)), Vector3(0, 0.18, 0), Color(Color("9b7cf0"), a), is_ghost)
+			_part(body, _box(Vector3(SPIN_LEN * 0.85, 0.02, 0.11), false), Vector3(0, 0.31, 0), tint, true)
+		"trampoline":
+			bounce = 0.6
+			_part(body, _cyl(TRAMP_R, TRAMP_H), Vector3(0, TRAMP_H * 0.5, 0), Color(Color("ff5fa2"), a), is_ghost)
+			_part(body, _cyl(TRAMP_R * 0.72, 0.01, false), Vector3(0, TRAMP_H + 0.005, 0), Color(Color("ffd1e6"), a), true)
+			_part(body, _cyl(TRAMP_R + 0.03, 0.04, false), Vector3(0, 0.02, 0), tint, true)
+		"ramp":
+			bounce = 0.15
+			var pm := PrismMesh.new()
+			pm.size = Vector3(RAMP_SIZE.x, RAMP_SIZE.y, RAMP_SIZE.z)
+			pm.left_to_right = 1.0   # the high side at +x; turned below so it faces forward (-z)
+			var mi := MeshInstance3D.new()
+			mi.mesh = pm
+			mi.material_override = _mat(Color(Color("4dd0a8"), a))
+			mi.rotation.y = PI / 2.0
+			mi.position = Vector3(0, RAMP_SIZE.y * 0.5, 0)
+			body.add_child(mi)
+			if not is_ghost:
+				var cs := CollisionShape3D.new()
+				cs.shape = pm.create_convex_shape()
+				cs.rotation.y = PI / 2.0
+				cs.position = mi.position
+				body.add_child(cs)
+			_part(body, _box(Vector3(RAMP_SIZE.z, 0.03, 0.06), false), Vector3(0, RAMP_SIZE.y, -RAMP_SIZE.x * 0.5 + 0.03), tint, true)
+	if body is StaticBody3D or body is AnimatableBody3D:
+		var mat := PhysicsMaterial.new()
+		mat.bounce = bounce
+		(body as StaticBody3D).physics_material_override = mat
+	return body
+
+
+## mesh_and_shape: [Mesh, Shape3D or null]
+func _part(body: Node3D, mesh_and_shape: Array, pos: Vector3, col: Color, no_collision: bool) -> void:
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh_and_shape[0]
+	mi.material_override = _mat(col)
+	mi.position = pos
+	body.add_child(mi)
+	if not no_collision and mesh_and_shape[1] != null:
+		var cs := CollisionShape3D.new()
+		cs.shape = mesh_and_shape[1]
+		cs.position = pos
+		body.add_child(cs)
+
+
+func _cyl(r: float, h: float, with_shape := true) -> Array:
+	var m := CylinderMesh.new()
+	m.top_radius = r
+	m.bottom_radius = r
+	m.height = h
+	var s: Shape3D = null
+	if with_shape:
+		var cs := CylinderShape3D.new()
+		cs.radius = r
+		cs.height = h
+		s = cs
+	return [m, s]
+
+
+func _box(size: Vector3, with_shape := true) -> Array:
+	var m := BoxMesh.new()
+	m.size = size
+	var s: Shape3D = null
+	if with_shape:
+		var bs := BoxShape3D.new()
+		bs.size = size
+		s = bs
+	return [m, s]
+
+
+func _set_ghost(type: String) -> void:
+	if ghost != null:
+		ghost.queue_free()
+		ghost = null
+	ghost_type = type
+	if type != "":
+		ghost = _make_gimmick(type, PLAYER, true)
+		ghost.visible = false
+		add_child(ghost)
+
+
+# --- per-frame visuals ---------------------------------------------------------
+
+func _process(_delta: float) -> void:
+	var waiting := -1
+	if state == State.AIM:
+		waiting = PLAYER
+	elif state == State.CPU_THINK and gift_queue.is_empty():
+		waiting = current_team
+	hand_ball.visible = waiting >= 0
+	if waiting >= 0:
+		hand_ball.material_override = team_mats[waiting]
+	if ghost != null:
+		var on := state == State.PLACE and mouse_w.x > -TABLE_HALF_W and mouse_w.x < TABLE_HALF_W and mouse_w.y > GRID_Z0 and mouse_w.y < TABLE_NEAR
+		ghost.visible = on
+		ghost.position = Vector3(mouse_w.x, 0.0, mouse_w.y)
+		ghost.rotation.y = ghost_rot
+		ghost.scale = Vector3.ONE if _can_place(mouse_w) else Vector3.ONE * 0.6
+	if state == State.PLACE:
+		mouse = get_viewport().get_mouse_position()
+		mouse_w = _floor_point(mouse)
+	hud.queue_redraw()
+
+
+func _proj(p: Vector3) -> Vector2:
+	return camera.unproject_position(p)
+
+
+func _proj_ring(c: Vector3, r: float, n := 24) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in n:
+		var a := TAU * i / n
+		pts.append(_proj(c + Vector3(cos(a), 0.0, sin(a)) * r))
+	return pts
+
+
+func _draw_hud() -> void:
+	_draw_lines()
+	if state == State.GIFT:
+		var pulse := 0.25 + 0.15 * sin(Time.get_ticks_msec() / 150.0)
+		for c in _empty_cells():
+			var cc := _cell_center3(c) + Vector3(0, 0.01, 0)
+			var h := CELL * 0.45
+			var quad := PackedVector2Array([_proj(cc + Vector3(-h, 0, -h)), _proj(cc + Vector3(h, 0, -h)), _proj(cc + Vector3(h, 0, h)), _proj(cc + Vector3(-h, 0, h))])
+			hud.draw_colored_polygon(quad, Color(1, 1, 0.6, pulse))
+	if aim_v != Vector3.ZERO and (state == State.AIM or state == State.CPU_THINK):
+		_draw_aim()
+	_draw_pops()
+	_draw_miss_marks()
+	_draw_panels()
+	if show_debug:
+		_text("DEBUG: バウンド目安 ON（F1 で切り替え）", Vector2(346, 24), 15, Color("ffe066"))
+	if state == State.OVER:
+		var box := Rect2(330, 290, 620, 130)
+		hud.draw_rect(box, Color(0, 0, 0, 0.8))
+		hud.draw_multiline_string(font, box.position + Vector2(0, 52), message, HORIZONTAL_ALIGNMENT_CENTER, box.size.x, 34, -1, Color.WHITE)
+
+
+func _draw_aim() -> void:
+	var col := Color("ffe066").lerp(Color("ff4d4d"), aim_power)
+	var spot := _first_bounce(aim_v)
+	var hand := _proj(HAND)
+	var at := _proj(spot)
+	# rubber band behind the hand (player only)
+	if dragging:
+		var pull := (drag_start_w - mouse_w).limit_length(MAX_DRAG)
+		hud.draw_line(_proj(Vector3(HAND.x, 0.0, HAND.z)), _proj(Vector3(HAND.x - pull.x, 0.0, HAND.z - pull.y)), Color(1, 1, 1, 0.35), 3.0)
+	# arrow from the hand down to the first bounce
+	hud.draw_line(hand, at, col, 5.0)
+	var d := (at - hand).normalized()
+	var side := d.orthogonal() * 9.0
+	hud.draw_colored_polygon(PackedVector2Array([at + d * 4.0, at - d * 16.0 + side, at - d * 16.0 - side]), col)
+	var ring := _proj_ring(spot, 0.18)
+	ring.append(ring[0])
+	hud.draw_polyline(ring, col, 2.5)
+	# the way it heads after the bounce: a short line on the floor
+	var fwd := Vector3(aim_v.x, 0.0, aim_v.z).normalized()
+	for k in 6:
+		var a := spot + fwd * (0.4 + k * 0.35)
+		var b := spot + fwd * (0.55 + k * 0.35)
+		hud.draw_line(_proj(a), _proj(b), Color(1, 1, 1, 0.45 - k * 0.06), 2.0)
+	_text("%d%%" % roundi(aim_power * 100.0), hand + Vector2(18, 6), 20, col)
+	if show_debug:
+		# rough guess of the next bounces: plain ballistics with the floor's bounce
+		var e := FIELD_BOUNCE + BALL_BOUNCE
+		var vy := sqrt(aim_v.y * aim_v.y + 2.0 * 9.8 * (HAND.y - BALL_R)) * e
+		var vh := Vector2(aim_v.x, aim_v.z) * 0.85
+		var p := spot
+		for k in 3:
+			var t := 2.0 * vy / 9.8
+			var q := p + Vector3(vh.x, 0.0, vh.y) * t
+			var r2 := _proj_ring(q, 0.14)
+			r2.append(r2[0])
+			hud.draw_polyline(r2, Color(1, 1, 1, 0.6), 1.5)
+			p = q
+			vy *= e
+			vh *= 0.85
+
+
+func _draw_lines() -> void:
+	for t in 2:
+		for line in lines[t]:
+			var a := _proj(_cell_center3(line.cells[0]) + Vector3(0, 0.05, 0))
+			var b := _proj(_cell_center3(line.cells[-1]) + Vector3(0, 0.05, 0))
+			var c: Color = TEAM_COLOR[t]
+			hud.draw_line(a, b, Color(c, 0.5), 16.0 if line.bingo else 9.0)
+			if line.bingo:
+				_text("BINGO x%d" % BoardSim.BINGO_MULT, (a + b) / 2.0 + Vector2(-44, -14), 20, Color.WHITE)
+
+
+func _draw_pops() -> void:
+	var now := Time.get_ticks_msec()
+	for p in pops:
+		var age: float = (now - p.time) / float(POP_MSEC)
+		if age >= 1.0:
+			continue
+		var ring := _proj_ring(p.pos + Vector3(0, 0.02, 0), CUP_R * (0.9 + age * 0.8))
+		ring.append(ring[0])
+		hud.draw_polyline(ring, Color(1, 1, 0.8, 1.0 - age), 3.0)
+		var at := _proj(p.pos + Vector3(0, 0.4 + age * 0.3, 0))
+		hud.draw_string_outline(font, at + Vector2(-24, 0), "スポッ", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, 5, Color(0, 0, 0, 1.0 - age))
+		_text("スポッ", at + Vector2(-24, 0), 20, Color(1, 1, 0.8, 1.0 - age))
+
+
+func _draw_miss_marks() -> void:
+	var now := Time.get_ticks_msec()
+	for m in miss_marks:
+		var age: float = (now - m.time) / float(MISS_MARK_MSEC)
+		if age >= 1.0:
+			continue
+		var a := 1.0 - age * age
+		var p: Vector3 = m.pos
+		var c := _proj(Vector3(p.x, BALL_R, p.z))
+		if m.reason != MISS_OUT:
+			hud.draw_circle(c, 9.0, Color(TEAM_COLOR[m.team], 0.5 * a))
+		var s := 11.0
+		var red := Color(1, 0.25, 0.2, a)
+		hud.draw_line(c + Vector2(-s, -s), c + Vector2(s, s), red, 4.0)
+		hud.draw_line(c + Vector2(-s, s), c + Vector2(s, -s), red, 4.0)
+		var label: String = MISS_TEXT[m.reason] + "！"
+		var at := c + Vector2(-30, -s - 8 - age * 20.0)
+		hud.draw_string_outline(font, at, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, 6, Color(0, 0, 0, a))
+		_text(label, at, 22, Color(1, 0.9, 0.4, a))
+
+
+func _draw_panels() -> void:
+	hud.draw_rect(Rect2(0, 0, PANEL_W, 720), Color(0.08, 0.09, 0.12, 0.85))
+	hud.draw_rect(Rect2(1280 - PANEL_W, 0, PANEL_W, 720), Color(0.08, 0.09, 0.12, 0.85))
+	_text("bounce 3D", Vector2(30, 56), 36, Color.WHITE)
+	_text("ラウンド %d / %d" % [mini(round_i + 1, ROUNDS), ROUNDS], Vector2(32, 92), 20, Color(1, 1, 1, 0.7))
+	_draw_team_box(PLAYER, Rect2(16, 110, PANEL_W - 32, 130))
+	_draw_team_box(CPU, Rect2(1280 - PANEL_W + 16, 110, PANEL_W - 32, 130))
+
+	if state == State.PLACE:
+		_text("ギミックを選ぶ", Vector2(30, 272), 20, Color.WHITE)
+		for i in choices.size():
+			var r := _card_rect(i)
+			var on := i == selected
+			hud.draw_rect(r, Color(1, 1, 1, 0.16 if on else 0.06))
+			if on:
+				hud.draw_rect(r, Color("ffe066"), false, 2.0)
+			_draw_gimmick_icon(choices[i], r.position + Vector2(46, r.size.y / 2.0))
+			_text(GIMMICK_NAME[choices[i]], r.position + Vector2(84, 30), 19, Color.WHITE)
+			_text(GIMMICK_DESC[choices[i]], r.position + Vector2(84, 56), 13, Color(1, 1, 1, 0.7))
+
+	hud.draw_multiline_string(font, Vector2(24, 580), message, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 40, 17, -1, Color.WHITE)
+
+	var rules := "ルール\n" \
+		+ "・引っ張って離すと、ボールを手前の床に叩きつけるように投げる。矢印の先で 1 回跳ねて、奥のマスへポーンと飛んでいく\n" \
+		+ "・マスはお皿になっていて、真ん中のカップに入るとスポッと収まる。床で 1 回も跳ねずに入ったら「ノーバウンド」で無効\n" \
+		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
+		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
+		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \
+		+ "・はずれたボールは消えて、相手が好きな空きマスにボールを置ける\n" \
+		+ "・毎ラウンド、お互いギミックを 1 つずつ置く（床でもマスの上でも OK）\n" \
+		+ "・R キーでやり直し / F1 でバウンド目安（デバッグ）"
+	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 14, -1, Color(1, 1, 1, 0.75))
+
+
+func _draw_team_box(t: int, r: Rect2) -> void:
+	var active := (state == State.AIM or state == State.CPU_THINK or state == State.ROLLING) and current_team == t
+	hud.draw_rect(r, Color(TEAM_COLOR[t], 0.18 if active else 0.08))
+	hud.draw_rect(r, Color(TEAM_COLOR[t], 0.9 if active else 0.4), false, 2.0)
+	hud.draw_circle(r.position + Vector2(24, 28), 9, TEAM_COLOR[t])
+	_text(TEAM_NAME[t], r.position + Vector2(42, 36), 22, Color.WHITE)
+	_text(str(scores[t]), r.position + Vector2(20, 96), 52, Color.WHITE)
+	_text("点", r.position + Vector2(20 + 32 * str(scores[t]).length(), 96), 20, Color(1, 1, 1, 0.7))
+	_text("残りボール %d" % shots_left[t], r.position + Vector2(r.size.x - 120, 96), 18, Color(1, 1, 1, 0.8))
+
+
+func _draw_gimmick_icon(type: String, c: Vector2) -> void:
+	match type:
+		"bumper":
+			hud.draw_circle(c, 22, Color("ff9f1c"))
+			hud.draw_circle(c, 12, Color("ffd166"))
+		"wall":
+			var axis := Vector2(1, -1).normalized() * 30.0
+			hud.draw_line(c - axis, c + axis, Color("e8e8e8"), 8.0)
+		"spinner":
+			var axis := Vector2(1, -0.35).normalized() * 30.0
+			hud.draw_line(c - axis, c + axis, Color("b39dff"), 9.0)
+			hud.draw_circle(c, 7, Color("e0e0ff"))
+			hud.draw_arc(c, 34, -0.6, 0.6, 10, Color(1, 1, 1, 0.6), 2.0)
+			hud.draw_arc(c, 34, PI - 0.6, PI + 0.6, 10, Color(1, 1, 1, 0.6), 2.0)
+		"trampoline":
+			hud.draw_circle(c, 24, Color("ff5fa2"))
+			hud.draw_circle(c, 16, Color("ffd1e6"))
+			hud.draw_line(c + Vector2(0, -6), c + Vector2(0, -30), Color.WHITE, 2.0)
+			hud.draw_colored_polygon(PackedVector2Array([c + Vector2(0, -36), c + Vector2(-6, -26), c + Vector2(6, -26)]), Color.WHITE)
+		"ramp":
+			hud.draw_colored_polygon(PackedVector2Array([c + Vector2(-26, 14), c + Vector2(26, 14), c + Vector2(26, -14)]), Color("4dd0a8"))
+			hud.draw_arc(c + Vector2(20, -14), 18, -PI * 0.9, -PI * 0.4, 8, Color.WHITE, 2.0)
+
+
+func _card_rect(i: int) -> Rect2:
+	return Rect2(16, 290 + i * 88, PANEL_W - 32, 78)
+
+
+func _text(s: String, p: Vector2, size: int, col: Color) -> void:
+	hud.draw_string(font, p, s, HORIZONTAL_ALIGNMENT_LEFT, -1, maxi(size, 8), col)
+
+
+# --- helpers -----------------------------------------------------------------
+
+func _wait(sec: float) -> void:
+	if autoplay and not realtime:
+		await get_tree().process_frame
+	else:
+		await get_tree().create_timer(sec).timeout
+
+
+func _log(s: String) -> void:
+	if autoplay or calib or mousebot or OS.is_debug_build():
+		print(s)
+
+
+## Saves a screenshot (with --shots <dir>), so a windowed autoplay run can be checked.
+func _snap(tag: String) -> void:
+	if shot_dir == "" or shot_n >= 40:
+		return
+	await RenderingServer.frame_post_draw
+	await RenderingServer.frame_post_draw  # the first one can still be the old frame
+	var img := get_viewport().get_texture().get_image()
+	img.save_png("%s/%02d_%s.png" % [shot_dir, shot_n, tag])
+	shot_n += 1
+
+
+## --mousebot: plays the human side through real input events, like a mouse would.
+func _run_mousebot() -> void:
+	while state != State.OVER:
+		await _wait(0.3)
+		_log("mousebot: %s" % State.keys()[state])
+		match state:
+			State.PLACE:
+				_bot_click(_card_rect(CHOICES - 1).get_center(), MOUSE_BUTTON_LEFT)
+				_bot_click(_proj(Vector3(1.0, 0, -5.0)), MOUSE_BUTTON_RIGHT)  # rotate once
+				for k in 20:
+					var p := Vector3(randf_range(PLACE_MIN.x, PLACE_MAX.x), 0.0, randf_range(PLACE_MIN.y, PLACE_MAX.y))
+					if _can_place(Vector2(p.x, p.z)):
+						_bot_click(_proj(p), MOUSE_BUTTON_LEFT)
+						break
+			State.AIM:
+				var from := _proj(Vector3(HAND.x, 0, HAND.z - 1.0))
+				var to := _proj(Vector3(HAND.x + randf_range(-0.3, 0.3), 0, HAND.z - 1.0 + randf_range(0.4, 1.6)))
+				_bot_button(from, true)
+				for k in 5:
+					var m := InputEventMouseMotion.new()
+					m.position = from.lerp(to, (k + 1) / 5.0)
+					m.global_position = m.position
+					get_viewport().push_input(m, true)
+					await get_tree().process_frame
+				_snap("player_aim")
+				await _wait(0.4)
+				_bot_button(to, false)
+			State.GIFT:
+				var cells := _empty_cells()
+				if not cells.is_empty():
+					_bot_click(_proj(_cell_center3(cells.pick_random())), MOUSE_BUTTON_LEFT)
+
+
+func _bot_button(at: Vector2, pressed: bool, button := MOUSE_BUTTON_LEFT) -> void:
+	var e := InputEventMouseButton.new()
+	e.position = at
+	e.global_position = at
+	e.button_index = button
+	e.pressed = pressed
+	get_viewport().push_input(e, true)
+
+
+func _bot_click(at: Vector2, button: MouseButton) -> void:
+	_bot_button(at, true, button)
+	_bot_button(at, false, button)
+
+
+## --calib: throws straight shots at every power on an empty board and prints where they
+## end up, to fill in CALIB.
+func _run_calibration() -> void:
+	values.clear()
+	for i in COLS * ROWS:
+		values.append(1)
+	_paint_grid()
+	await get_tree().physics_frame
+	var results := {}
+	for pi_ in 21:
+		var power := pi_ / 20.0
+		var dists := []
+		var outcome := {"cup": 0, "out": 0, "short": 0, "flat": 0}
+		for k in 3:
+			var ang := deg_to_rad(randf_range(-6.0, 6.0))
+			var v := _shot_velocity(Vector2(0, -1).rotated(ang), power)
+			var b := _spawn_ball(HAND, v, 0, false)
+			roll_time = 0.0
+			rest_time = 0.0
+			while not _track_balls(1.0 / PHYSICS_HZ) and roll_time < MAX_ROLL_TIME:
+				await get_tree().physics_frame
+				roll_time += 1.0 / PHYSICS_HZ
+			var p: Vector3 = (b.body as Node3D).global_position
+			if b.out:
+				outcome.out += 1
+			elif _cell_of(p).x < 0:
+				outcome.short += 1
+				dists.append(HAND.z - p.z)
+			else:
+				dists.append(HAND.z - p.z)
+				if _cup_of(p).x >= 0:
+					outcome.cup += 1
+				else:
+					outcome.flat += 1
+			(b.body as Node).queue_free()
+			balls.clear()
+			await get_tree().physics_frame
+		dists.sort()
+		var mean := 0.0
+		for d in dists:
+			mean += d
+		mean = mean / dists.size() if not dists.is_empty() else 0.0
+		print("power %.2f  mean %.2f  dists %s  %s" % [power, mean, dists.map(func(x): return snappedf(x, 0.1)), outcome])
+		results[power] = mean
+	get_tree().quit()
