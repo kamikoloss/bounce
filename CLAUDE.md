@@ -13,6 +13,11 @@ The owner develops solo and talks in Japanese.
   Keep it free of nodes/drawing so another view (e.g. 3D) can reuse it.
 - `main.gd`: turn flow (state machine), input, drawing, CPU. Only the `WAIT` state may call
   `next_turn()`, so exactly one chain of turns runs at a time.
+- The table is drawn in perspective (`_proj` / `_unproject`, camera constants `PITCH_DEG`,
+  `CAM_DIST`), but all game logic uses flat table coordinates plus a height `z`.
+  Mouse input is converted with `_unproject` into `mouse_w` before the logic sees it.
+- Only the ball nearest a cell's center is pulled into it; a second ball in that cell rolls
+  to a stop and counts as a miss. (Pulling both made them push each other forever.)
 - Tuning values are constants at the top of each file.
 
 ## Testing

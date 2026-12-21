@@ -1,23 +1,40 @@
 class_name BoardSim
 extends RefCounted
-## Deterministic top-down ball physics for the board.
+## Deterministic ball physics for the board, with height: balls fly, hop and roll.
+## Positions are top-down (x, y) on the table plus a height z above it.
 ## The live game, the aim preview and the CPU all step this same code at a fixed DT,
-## so a simulated shot plays out exactly like the real one.
+## so a simulated shot plays out exactly like the real one. No drawing here.
 
 const DT := 1.0 / 120.0
 const BALL_R := 14.0
-const FRICTION := 520.0          # px/s^2 of slowdown while rolling
-const WALL_E := 0.8              # bounciness of table edges and walls
-const BALL_E := 0.9              # bounciness between balls
-const STOP_SPEED := 6.0
-const POCKET_SPEED := 140.0      # below this speed, a ball on the grid is pulled into its cell
-const POCKET_K := 40.0
-const POCKET_DAMP := 6.0
 
+# rolling on the table
+const FRICTION := 900.0          # px/s^2 of slowdown while rolling
+const STOP_SPEED := 12.0
+const WALL_E := 0.8              # bounciness of the table rails and walls
+const BALL_E := 0.9              # bounciness between balls
+
+# settling into a cell: below POCKET_SPEED, a ball on the grid is pulled to its cell's center
+const POCKET_SPEED := 160.0
+const POCKET_K := 90.0
+const POCKET_DAMP := 16.0
+const POCKET_SNAP := 3.0         # close enough to the center to snap and stop
+
+# flying and hopping
+const GRAVITY := 2600.0
+const LOFT := 0.6                # a shot's upward speed = its forward speed * LOFT
+const HOP_E := 0.45              # share of the fall speed a landing bounces back up
+const LANDING_KEEP := 0.85       # share of forward speed kept on each landing
+const MIN_HOP_VZ := 60.0         # landings slower than this stop hopping
+
+# gimmicks
 const BUMPER_R := 22.0
+const BUMPER_H := 24.0           # balls flying higher than this pass over
 const BUMPER_KICK := 420.0       # minimum speed a bumper sends a ball away at
+const BUMPER_POP := 140.0        # bumpers also knock the ball a little into the air
 const WALL_LEN := 96.0
 const WALL_HALF_T := 4.0
+const WALL_H := 26.0
 const BOOSTER_SIZE := Vector2(40, 70)   # x: width, y: length along its arrow
 const BOOSTER_ACCEL := 1700.0
 const MUD_SIZE := Vector2(80, 56)
@@ -33,6 +50,8 @@ var rows: int
 
 var pos := PackedVector2Array()
 var vel := PackedVector2Array()
+var z := PackedFloat32Array()    # height of the ball's bottom above the table
+var vz := PackedFloat32Array()
 var team := PackedInt32Array()
 ## Each gimmick: {"type": "bumper"|"wall"|"booster"|"mud", "pos": Vector2, "rot": float, "team": int}
 var gimmicks: Array[Dictionary] = []
@@ -50,14 +69,23 @@ func copy() -> BoardSim:
 	var s := BoardSim.new(table, grid_origin, cell, cols, rows)
 	s.pos = pos.duplicate()
 	s.vel = vel.duplicate()
+	s.z = z.duplicate()
+	s.vz = vz.duplicate()
 	s.team = team.duplicate()
 	s.gimmicks = gimmicks  # gimmicks never change during a simulation, so sharing is safe
 	return s
 
 
-func add_ball(p: Vector2, v: Vector2, t: int) -> int:
+## Upward speed for a shot with this forward velocity.
+static func loft_for(v: Vector2) -> float:
+	return v.length() * LOFT
+
+
+func add_ball(p: Vector2, v: Vector2, t: int, p_vz := 0.0) -> int:
 	pos.append(p)
 	vel.append(v)
+	z.append(0.0)
+	vz.append(p_vz)
 	team.append(t)
 	return pos.size() - 1
 
@@ -65,19 +93,23 @@ func add_ball(p: Vector2, v: Vector2, t: int) -> int:
 func remove_ball(i: int) -> void:
 	pos.remove_at(i)
 	vel.remove_at(i)
+	z.remove_at(i)
+	vz.remove_at(i)
 	team.remove_at(i)
 
 
 func is_at_rest() -> bool:
-	for v in vel:
-		if v != Vector2.ZERO:
+	for i in pos.size():
+		if _moving(i):
 			return false
 	return true
 
 
 func freeze() -> void:
-	for i in vel.size():
+	for i in pos.size():
 		vel[i] = Vector2.ZERO
+		z[i] = 0.0
+		vz[i] = 0.0
 
 
 func simulate_until_rest(max_time: float) -> void:
@@ -91,44 +123,56 @@ func simulate_until_rest(max_time: float) -> void:
 func step() -> void:
 	var n := pos.size()
 	for i in n:
-		if vel[i] == Vector2.ZERO and not _on_booster(pos[i]):
+		if not _moving(i) and not _on_booster(pos[i]):
 			continue
-		var r := _advance(pos[i], vel[i])
+		var r := _advance(pos[i], vel[i], z[i], vz[i], i)
 		pos[i] = r[0]
 		vel[i] = r[1]
+		z[i] = r[2]
+		vz[i] = r[3]
 	for i in n:
 		for j in range(i + 1, n):
-			if vel[i] == Vector2.ZERO and vel[j] == Vector2.ZERO:
+			if not _moving(i) and not _moving(j):
 				continue  # two resting balls never need checking
 			_collide_pair(i, j)
 
 
-## Path of one new ball for the aim arrow. Other balls are treated as stops:
-## the path ends where it would first touch one, since what happens next is a guess.
-func trace(start: Vector2, v: Vector2, max_bounces: int, max_time := 4.0) -> PackedVector2Array:
-	var pts := PackedVector2Array([start])
+## Path of one new ball for the aim preview, as Vector3(x, y, height).
+## Other balls are treated as stops: the path ends where it would first touch one.
+## Returns {"points": PackedVector3Array, "landings": PackedVector3Array}.
+func trace(start: Vector2, v: Vector2, p_vz: float, max_bounces: int, max_time := 3.0) -> Dictionary:
+	var pts := PackedVector3Array([Vector3(start.x, start.y, 0.0)])
+	var landings := PackedVector3Array()
 	var p := start
+	var h := 0.0
+	var hv := p_vz
 	var bounces := 0
 	var t := 0.0
 	var n := 0
-	while t < max_time and v != Vector2.ZERO:
+	while t < max_time and (v != Vector2.ZERO or h > 0.0 or hv != 0.0):
 		var before := v
-		var r := _advance(p, v)
+		var was_flying := h > 0.0
+		var r := _advance(p, v, h, hv)
 		p = r[0]
 		v = r[1]
+		h = r[2]
+		hv = r[3]
 		t += DT
 		n += 1
-		if _touches_ball(p):
+		var here := Vector3(p.x, p.y, h)
+		if h < BALL_R * 2.0 and _touches_ball(p):
 			break
+		if was_flying and h == 0.0:
+			landings.append(here)
 		if _bounced(before, v):
-			pts.append(p)
+			pts.append(here)
 			bounces += 1
 			if bounces > max_bounces:
-				return pts
+				return {"points": pts, "landings": landings}
 		elif n % 3 == 0:
-			pts.append(p)
-	pts.append(p)
-	return pts
+			pts.append(here)
+	pts.append(Vector3(p.x, p.y, h))
+	return {"points": pts, "landings": landings}
 
 
 func cell_of(p: Vector2) -> Vector2i:
@@ -212,7 +256,24 @@ static func score_team(grid: Array, values: Array, w: int, h: int, t: int) -> Di
 
 # --- internals ---------------------------------------------------------------
 
-func _advance(p: Vector2, v: Vector2) -> Array:
+func _moving(i: int) -> bool:
+	return vel[i] != Vector2.ZERO or z[i] > 0.0 or vz[i] != 0.0
+
+
+## One DT step for a single ball. Returns [pos, vel, z, vz].
+## idx is the ball's own index (-1 for a ball that is not on the board yet, like the aim preview).
+func _advance(p: Vector2, v: Vector2, h: float, hv: float, idx := -1) -> Array:
+	if h > 0.0 or hv > 0.0:
+		# in the air: only gravity, until it lands
+		hv -= GRAVITY * DT
+		h += hv * DT
+		if h <= 0.0:
+			h = 0.0
+			hv = -hv * HOP_E if -hv > MIN_HOP_VZ else 0.0
+			v *= LANDING_KEEP
+		p += v * DT
+		return _collide_static(p, v, h, hv)
+
 	var friction := FRICTION
 	for g in gimmicks:
 		if g.type == "booster" and _inside(p, g, BOOSTER_SIZE):
@@ -221,21 +282,25 @@ func _advance(p: Vector2, v: Vector2) -> Array:
 			friction += MUD_FRICTION
 	var speed := v.length()
 	var c := cell_of(p)
-	if c.x >= 0 and speed < POCKET_SPEED:
+	# Only the ball nearest a cell's center is pulled in. Without this, two balls in one
+	# cell are both pulled to the center, keep pushing each other and never stop;
+	# now the second one just rolls to a stop and counts as a miss.
+	if c.x >= 0 and speed < POCKET_SPEED and not _cell_taken(c, p, idx):
 		var center := cell_center(c)
 		v += ((center - p) * POCKET_K - v * POCKET_DAMP) * DT
-		if v.length() < STOP_SPEED and p.distance_to(center) < 1.5:
-			return [center, Vector2.ZERO]
+		if v.length() < STOP_SPEED and p.distance_to(center) < POCKET_SNAP:
+			return [center, Vector2.ZERO, 0.0, 0.0]
 	elif speed > 0.0:
 		var ns := maxf(speed - friction * DT, 0.0)
 		if ns < STOP_SPEED:
-			return [p, Vector2.ZERO]
+			return [p, Vector2.ZERO, 0.0, 0.0]
 		v *= ns / speed
 	p += v * DT
-	return _collide_static(p, v)
+	return _collide_static(p, v, 0.0, 0.0)
 
 
-func _collide_static(p: Vector2, v: Vector2) -> Array:
+func _collide_static(p: Vector2, v: Vector2, h: float, hv: float) -> Array:
+	# the table rails are tall: they always bounce the ball back
 	var lo := table.position + Vector2(BALL_R, BALL_R)
 	var hi := table.end - Vector2(BALL_R, BALL_R)
 	if p.x < lo.x:
@@ -252,7 +317,7 @@ func _collide_static(p: Vector2, v: Vector2) -> Array:
 		v.y = -absf(v.y) * WALL_E
 
 	for g in gimmicks:
-		if g.type == "bumper":
+		if g.type == "bumper" and h < BUMPER_H:
 			var d: Vector2 = p - g.pos
 			var md := BALL_R + BUMPER_R
 			if d.length_squared() < md * md:
@@ -260,7 +325,8 @@ func _collide_static(p: Vector2, v: Vector2) -> Array:
 				p = g.pos + nrm * md
 				var vn := v.dot(nrm)
 				v = v - nrm * vn + nrm * maxf(absf(vn), BUMPER_KICK)
-		elif g.type == "wall":
+				hv = maxf(hv, BUMPER_POP)
+		elif g.type == "wall" and h < WALL_H:
 			var axis := Vector2.RIGHT.rotated(g.rot) * (WALL_LEN * 0.5)
 			var a: Vector2 = g.pos - axis
 			var b: Vector2 = g.pos + axis
@@ -273,10 +339,12 @@ func _collide_static(p: Vector2, v: Vector2) -> Array:
 				var vn := v.dot(nrm)
 				if vn < 0.0:
 					v -= nrm * vn * (1.0 + WALL_E)
-	return [p, v]
+	return [p, v, h, hv]
 
 
 func _collide_pair(i: int, j: int) -> void:
+	if absf(z[i] - z[j]) >= BALL_R * 2.0:
+		return  # one flies over the other
 	var d := pos[j] - pos[i]
 	var min_d := BALL_R * 2.0
 	var dist2 := d.length_squared()
@@ -293,10 +361,20 @@ func _collide_pair(i: int, j: int) -> void:
 		vel[i] -= nrm * imp
 		vel[j] += nrm * imp
 	# A resting ball that got shoved must wake up, or it would stay off-center.
-	if vel[i] == Vector2.ZERO:
+	if not _moving(i):
 		vel[i] = -nrm * (STOP_SPEED + 1.0)
-	if vel[j] == Vector2.ZERO:
+	if not _moving(j):
 		vel[j] = nrm * (STOP_SPEED + 1.0)
+
+
+## True if another ball in cell c sits at least as close to its center as point p.
+func _cell_taken(c: Vector2i, p: Vector2, idx: int) -> bool:
+	var center := cell_center(c)
+	var mine := p.distance_squared_to(center)
+	for j in pos.size():
+		if j != idx and cell_of(pos[j]) == c and pos[j].distance_squared_to(center) <= mine:
+			return true
+	return false
 
 
 func _inside(p: Vector2, g: Dictionary, size: Vector2) -> bool:
