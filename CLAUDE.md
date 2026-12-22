@@ -8,6 +8,9 @@ There are two versions:
 - `main.tscn` / `main.gd` + `board_sim.gd`: the original 2D version with a hand-written
   deterministic sim, kept as a reference. Run it with `godot --path . res://main.tscn`.
 
+`sample_bounce.tscn` is a practice range for comparing bounce feels (keys 1-4), not part of the game.
+It extends `main3d.gd` and only swaps the numbers in `FEELS`. Delete it once a feel is chosen.
+
 ## Workflow
 - Solo project: commit and push straight to `main`. No feature branches or PRs unless asked.
 - Commit after each change that works; push along with it.
