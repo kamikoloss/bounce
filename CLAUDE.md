@@ -37,6 +37,8 @@ It extends `main3d.gd` and only swaps the numbers in `FEELS`. Delete it once a f
   Gimmicks can't go near the hand (`PLACE_MAX`), or a spinner there bats every shot away.
 - Rules/turn flow are the same as the 2D version, plus goal cards: only `WAIT` may call `next_turn()`.
   Ownership comes from where balls rest (`_occupancy`); balls stay physical between shots.
+- Miss bonus: the opponent places a ball in one of `GIFT_CHOICES` (3) random empty cells
+  (`gift_cells`, highlighted for both sides). The 2D version still offers every empty cell.
 - Goal cards (`GOALS`, 3D only): `State.GOAL` comes before `PLACE`; the side behind picks first.
   Scored in `_end_round`: own card done = its points, else the opponent steals half if their
   balls make the shape. Doubled in the last round. These points live in `goal_points`, because

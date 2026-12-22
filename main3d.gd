@@ -5,7 +5,8 @@ extends Node3D
 ## floor in front, then bounces high like a ping-pong ball toward the 5x5 grid far away.
 ## Every cell is a shallow dish with a cup in the middle; balls rattle in and settle.
 ## Every horizontal or vertical line of 2+ of your balls scores the sum of its cells;
-## a full row or column is a BINGO (x3). A miss gives the opponent a free placement.
+## a full row or column is a BINGO (x3). A miss lets the opponent place
+## a free ball in one of GIFT_CHOICES random empty cells.
 ## Each round both sides also draft a goal card (GOALS), scored when the round ends.
 ##
 ## Run with `-- --autoplay` to have the CPU play both sides (headless testing);
@@ -99,6 +100,7 @@ const CHOICES := 3
 # --- rules -------------------------------------------------------------------
 const ROUNDS := 3
 const SHOTS_PER_ROUND := 2
+const GIFT_CHOICES := 3          # a miss lets the opponent pick one of this many random empty cells
 enum { MISS_OUT, MISS_SHORT, MISS_OVERLAP, MISS_NOBOUNCE }
 const MISS_TEXT := {MISS_OUT: "場外", MISS_SHORT: "とどかず", MISS_OVERLAP: "かぶり", MISS_NOBOUNCE: "ノーバウンド"}
 const MISS_MARK_MSEC := 2500
@@ -148,6 +150,7 @@ var goal_choices: Array = []     # what the player can pick from right now
 var goal_cells := {}             # card -> every set of cells that completes it
 var lines := [[], []]
 var gift_queue: Array[int] = []
+var gift_cells: Array[Vector2i] = []       # the cells on offer for the gift being placed
 var message := ""
 
 ## Every ball on the table, oldest first (the oldest ball in a cell keeps it):
@@ -240,6 +243,7 @@ func new_game() -> void:
 	lines = [[], []]
 	shots_left = [ROUNDS * SHOTS_PER_ROUND, ROUNDS * SHOTS_PER_ROUND]
 	gift_queue.clear()
+	gift_cells.clear()
 	shots_taken = 0
 	dragging = false
 	aim_v = Vector3.ZERO
@@ -584,11 +588,14 @@ func _process_gifts() -> void:
 	var id := game_id
 	while not gift_queue.is_empty():
 		var t: int = gift_queue.pop_front()
-		if _empty_cells().is_empty():
+		gift_cells = _empty_cells()
+		if gift_cells.is_empty():
 			continue
+		gift_cells.shuffle()
+		gift_cells.resize(mini(GIFT_CHOICES, gift_cells.size()))
 		if t == PLAYER and not autoplay:
 			state = State.GIFT
-			message += "\n光っている空きマスをクリックしてボールを置こう"
+			message += "\n光っているマスから 1 つ選んで、クリックでボールを置こう"
 			return  # _unhandled_input resumes this after the click
 		state = State.WAIT
 		message += "\n%sがボーナスのボールを置くよ..." % TEAM_NAME[t]
@@ -605,6 +612,7 @@ func _process_gifts() -> void:
 
 
 func _place_gift(c: Vector2i, t: int) -> void:
+	gift_cells.clear()
 	# dropped into the cup from just above, so it settles there by itself
 	_spawn_ball(_cell_center3(c) + Vector3(0, 0.15, 0), Vector3.ZERO, t, true)
 	# count it right away, even before it has landed
@@ -809,11 +817,12 @@ func _board_value(grid: Array, t: int) -> float:
 	return val
 
 
+## The best of the cells on offer (gift_cells) for team t.
 func _best_gift_cell(t: int) -> Vector2i:
 	var grid: Array = _occupancy().grid
 	var best := -INF
 	var best_c := Vector2i.ZERO
-	for c in _empty_cells():
+	for c in gift_cells:
 		var g := grid.duplicate()
 		g[c.y * COLS + c.x] = t
 		var val := _board_value(g, t) + randf() * 0.01
@@ -919,7 +928,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		State.GIFT:
 			if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
 				var c := _cell_of(Vector3(mouse_w.x, 0.0, mouse_w.y))
-				if c in _empty_cells():
+				if c in gift_cells:
 					state = State.WAIT
 					_place_gift(c, PLAYER)
 					_process_gifts()
@@ -1368,13 +1377,15 @@ func _proj_ring(c: Vector3, r: float, n := 24) -> PackedVector2Array:
 
 func _draw_hud() -> void:
 	_draw_lines()
-	if state == State.GIFT:
+	if not gift_cells.is_empty():
 		var pulse := 0.25 + 0.15 * sin(Time.get_ticks_msec() / 150.0)
-		for c in _empty_cells():
+		for c in gift_cells:
 			var cc := _cell_center3(c) + Vector3(0, 0.01, 0)
 			var h := CELL * 0.45
 			var quad := PackedVector2Array([_proj(cc + Vector3(-h, 0, -h)), _proj(cc + Vector3(h, 0, -h)), _proj(cc + Vector3(h, 0, h)), _proj(cc + Vector3(-h, 0, h))])
 			hud.draw_colored_polygon(quad, Color(1, 1, 0.6, pulse))
+			quad.append(quad[0])
+			hud.draw_polyline(quad, Color(1, 1, 1, 0.6 + pulse), 3.0)  # an outline, so it also stands out on yellow cells
 	if aim_v != Vector3.ZERO and (state == State.AIM or state == State.CPU_THINK):
 		_draw_aim()
 	_draw_pops()
@@ -1513,7 +1524,7 @@ func _draw_panels() -> void:
 		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
 		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \
-		+ "・はずれたボールは消えて、相手が好きな空きマスにボールを置ける\n" \
+		+ "・はずれたボールは消えて、相手がランダムに光る空きマス %d つから 1 つ選んでボールを置ける\n" % GIFT_CHOICES \
 		+ "・毎ラウンド、目的の札を 1 枚ずつ選ぶ（負けている側が先）。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % GOAL_LAST_MULT \
 		+ "・毎ラウンド、お互いギミックを 1 つずつ置く（床でもマスの上でも OK）\n" \
 		+ "・R キーでやり直し / F1 でバウンド目安（デバッグ）"
@@ -1631,9 +1642,7 @@ func _run_mousebot() -> void:
 				await _wait(0.4)
 				_bot_button(to, false)
 			State.GIFT:
-				var cells := _empty_cells()
-				if not cells.is_empty():
-					_bot_click(_proj(_cell_center3(cells.pick_random())), MOUSE_BUTTON_LEFT)
+				_bot_click(_proj(_cell_center3(gift_cells.pick_random())), MOUSE_BUTTON_LEFT)
 
 
 func _bot_button(at: Vector2, pressed: bool, button := MOUSE_BUTTON_LEFT) -> void:
