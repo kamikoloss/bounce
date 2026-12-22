@@ -32,8 +32,15 @@ There are two versions:
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
   pop) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D turned only while rolling.
   Gimmicks can't go near the hand (`PLACE_MAX`), or a spinner there bats every shot away.
-- Rules/turn flow are the same as the 2D version: only `WAIT` may call `next_turn()`.
+- Rules/turn flow are the same as the 2D version, plus goal cards: only `WAIT` may call `next_turn()`.
   Ownership comes from where balls rest (`_occupancy`); balls stay physical between shots.
+- Goal cards (`GOALS`, 3D only): `State.GOAL` comes before `PLACE`; the side behind picks first.
+  Scored in `_end_round`: own card done = its points, else the opponent steals half if their
+  balls make the shape. Doubled in the last round. These points live in `goal_points`, because
+  `scores` is recomputed from the board after every shot. The CPU sees cards through
+  `_board_value`, so it both aims and places gifts for them. To add a card: an entry in `GOALS`
+  plus its cell sets in `_build_goal_cells`. Cards tend to widen the leader's gap, so check
+  the final score gaps over many autoplay runs after changing their points.
 - CPU: picks a target cell (`_cpu_pick_target`), aims straight at it and picks the power from
   `CALIB` (measured distance per power). Re-measure with `--calib` after changing physics.
   Physics is chaotic on the grid, so the CPU's aim is only roughly right; that's intended.
@@ -49,7 +56,7 @@ Godot is not on PATH; it is the Steam build:
 
 - Fast CPU-vs-CPU match (time_scale 6): `godot --headless --path . -- --autoplay` (~10 s)
 - Human pacing: add `--realtime`.
-- Your side played through real mouse events (drag, card click, rotate, placement, gift click):
+- Your side played through real mouse events (goal card, drag, card click, rotate, placement, gift click):
   `godot --headless --path . -- --mousebot` (real time, ~2-3 min)
 - Screenshots: run with a window and `--shots <dir>`, e.g.
   `godot --path . -- --autoplay --realtime --shots C:/tmp/shots` or `-- --mousebot --shots ...`

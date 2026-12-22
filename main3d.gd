@@ -6,6 +6,7 @@ extends Node3D
 ## Every cell is a shallow dish with a cup in the middle; balls rattle in and settle.
 ## Every horizontal or vertical line of 2+ of your balls scores the sum of its cells;
 ## a full row or column is a BINGO (x3). A miss gives the opponent a free placement.
+## Each round both sides also draft a goal card (GOALS), scored when the round ends.
 ##
 ## Run with `-- --autoplay` to have the CPU play both sides (headless testing);
 ## add `--realtime` for normal pacing. `-- --calib` prints how far each power reaches.
@@ -16,7 +17,7 @@ extends Node3D
 
 ## WAIT = between steps (showing a result). Only WAIT may move on to the next turn,
 ## so exactly one chain of turns is ever running.
-enum State { PLACE, AIM, CPU_THINK, ROLLING, WAIT, GIFT, OVER }
+enum State { GOAL, PLACE, AIM, CPU_THINK, ROLLING, WAIT, GIFT, OVER }
 
 const PLAYER := 0
 const CPU := 1
@@ -101,6 +102,18 @@ const SHOTS_PER_ROUND := 2
 enum { MISS_OUT, MISS_SHORT, MISS_OVERLAP, MISS_NOBOUNCE }
 const MISS_TEXT := {MISS_OUT: "場外", MISS_SHORT: "とどかず", MISS_OVERLAP: "かぶり", MISS_NOBOUNCE: "ノーバウンド"}
 const MISS_MARK_MSEC := 2500
+
+# goal cards: each side holds one per round, face up. Reaching your own pays "pts"; if you
+# don't but the opponent's balls do, they steal GOAL_STEAL of it. The last round pays more.
+const GOALS := {
+	"far": {"name": "おく狙い", "desc": "奥の 2 段のどこかに 1 つ", "pts": 6},
+	"hook": {"name": "カギ型", "desc": "L 字の形に 3 つ", "pts": 6},
+	"four": {"name": "リーチ", "desc": "縦か横に 4 つ続ける", "pts": 6},
+}
+const GOAL_STEAL := 0.5
+const GOAL_LAST_MULT := 2
+const GOAL_MAX_NEED := 3         # cards that need more new balls than this are not offered
+const GOAL_NEVER := 99
 const POP_MSEC := 700
 
 # --- aiming ------------------------------------------------------------------
@@ -128,7 +141,11 @@ var turn_order: Array[int] = []
 var turn_i := 0
 var current_team := PLAYER
 var shots_left := [0, 0]
-var scores := [0, 0]
+var scores := [0, 0]             # lines on the board + goal_points
+var goal_points := [0, 0]        # won with goal cards so far; unlike lines, never lost again
+var goals := ["", ""]            # each side's card this round ("" = none)
+var goal_choices: Array = []     # what the player can pick from right now
+var goal_cells := {}             # card -> every set of cells that completes it
 var lines := [[], []]
 var gift_queue: Array[int] = []
 var message := ""
@@ -195,6 +212,7 @@ func _ready() -> void:
 	sf.font_names = PackedStringArray(["Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans CJK JP", "sans-serif"])
 	font = sf
 	randomize()
+	_build_goal_cells()
 	_build_world()
 	if calib:
 		_run_calibration()
@@ -217,6 +235,8 @@ func new_game() -> void:
 		values.append([1, 1, 1, 2, 2, 3].pick_random())
 	_paint_grid()
 	scores = [0, 0]
+	goal_points = [0, 0]
+	goals = ["", ""]
 	lines = [[], []]
 	shots_left = [ROUNDS * SHOTS_PER_ROUND, ROUNDS * SHOTS_PER_ROUND]
 	gift_queue.clear()
@@ -240,12 +260,33 @@ func start_round() -> void:
 	choices.shuffle()
 	choices.resize(CHOICES)
 	selected = 0
+	_set_ghost("")
+	goals = ["", ""]
+	# whoever is behind picks a goal card first
+	var picker := CPU if scores[CPU] < scores[PLAYER] else PLAYER
 	if autoplay:
+		_cpu_pick_goal(picker)
+		_cpu_pick_goal(1 - picker)
 		_cpu_place(PLAYER)
 		_cpu_place(CPU)
 		state = State.WAIT
 		next_turn()
 		return
+	if picker == CPU:
+		_cpu_pick_goal(CPU)
+	goal_choices = _goal_options(PLAYER)
+	if goal_choices.is_empty():
+		_start_place()
+		return
+	state = State.GOAL
+	message = "ラウンド %d：目的の札を 1 枚選ぼう。" % (round_i + 1)
+	if goals[CPU] != "":
+		message += "\nCPU は「%s」を選んだ！" % GOALS[goals[CPU]].name
+
+
+func _start_place() -> void:
+	if goals[CPU] == "":
+		_cpu_pick_goal(CPU)
 	state = State.PLACE
 	_set_ghost(choices[selected])
 	message = "ラウンド %d：ギミックを 1 つ選んで、床かマスの上に置こう。\n右クリック / ホイールで回転。" % (round_i + 1)
@@ -257,11 +298,7 @@ func next_turn() -> void:
 		return
 	turn_i += 1
 	if turn_i >= turn_order.size():
-		round_i += 1
-		if round_i >= ROUNDS:
-			_game_over()
-		else:
-			start_round()
+		_end_round()
 		return
 	current_team = turn_order[turn_i]
 	if current_team == PLAYER and not autoplay:
@@ -269,6 +306,123 @@ func next_turn() -> void:
 		message = "あなたの番。ドラッグで引っ張って、離すと投げる！\n矢印の先で 1 回バウンドするよ"
 	else:
 		_cpu_turn(current_team)
+
+
+## Scores the goal cards, shows the result for a moment, then goes on.
+func _end_round() -> void:
+	var id := game_id
+	var grid: Array = _occupancy().grid
+	var notes := []
+	for t in 2:
+		if goals[t] == "":
+			continue
+		var title: String = GOALS[goals[t]].name
+		var won := _goal_winner(grid, t)
+		if won == -1:
+			notes.append("%sの「%s」は未達成" % [TEAM_NAME[t], title])
+			continue
+		var pts := _goal_points_for(t, won)
+		goal_points[won] += pts
+		if won == t:
+			notes.append("%sが「%s」達成！ +%d" % [TEAM_NAME[t], title, pts])
+		else:
+			notes.append("%sが「%s」を横取り！ +%d" % [TEAM_NAME[won], title, pts])
+	_update_scores()
+	if not notes.is_empty():
+		message = "\n".join(notes)
+		_log("goals: %s | score %d - %d" % [" / ".join(notes), scores[0], scores[1]])
+		_snap("goals")
+		await _wait(2.5)
+		if id != game_id:
+			return
+	round_i += 1
+	if round_i >= ROUNDS:
+		_game_over()
+	else:
+		start_round()
+
+
+# --- goal cards --------------------------------------------------------------
+
+func _build_goal_cells() -> void:
+	var far := []
+	var hook := []
+	var four := []
+	for y in ROWS:
+		for x in COLS:
+			var c := Vector2i(x, y)
+			if y < 2:  # row 0 is the far edge
+				far.append([c])
+			if x + 1 < COLS and y + 1 < ROWS:
+				# an L is a 2x2 block with one corner left out
+				var block := [c, c + Vector2i(1, 0), c + Vector2i(0, 1), c + Vector2i(1, 1)]
+				for skip in 4:
+					var l := block.duplicate()
+					l.remove_at(skip)
+					hook.append(l)
+			for d in [Vector2i(1, 0), Vector2i(0, 1)]:
+				var e: Vector2i = c + d * 3
+				if e.x < COLS and e.y < ROWS:
+					four.append([c, c + d, c + d * 2, e])
+	goal_cells = {"far": far, "hook": hook, "four": four}
+
+
+## How many more balls team t needs for this card (0 = done, GOAL_NEVER = blocked).
+func _goal_need(goal: String, grid: Array, t: int) -> int:
+	var best := GOAL_NEVER
+	for cells in goal_cells[goal]:
+		var need := 0
+		for c in cells:
+			var own: int = grid[c.y * COLS + c.x]
+			if own == 1 - t:
+				need = GOAL_NEVER
+				break
+			if own == -1:
+				need += 1
+		best = mini(best, need)
+	return best
+
+
+## Who gets the points of team t's card on this board: t, the opponent (a steal) or -1.
+func _goal_winner(grid: Array, t: int) -> int:
+	for k in [t, 1 - t]:
+		if _goal_need(goals[t], grid, k) == 0:
+			return k
+	return -1
+
+
+func _goal_value(goal: String) -> int:
+	return GOALS[goal].pts * (GOAL_LAST_MULT if round_i == ROUNDS - 1 else 1)
+
+
+func _goal_points_for(t: int, winner: int) -> int:
+	var pts := _goal_value(goals[t])
+	return pts if winner == t else int(pts * GOAL_STEAL)
+
+
+## Cards team t can pick: nobody has it done already, and it is within reach.
+## The two sides hold different cards unless only one card is left.
+func _goal_options(t: int) -> Array:
+	var grid: Array = _occupancy().grid
+	var out := []
+	for g in GOALS:
+		var need := _goal_need(g, grid, t)
+		if need > 0 and need <= GOAL_MAX_NEED and _goal_need(g, grid, 1 - t) > 0:
+			out.append(g)
+	if out.size() > 1:
+		out.erase(goals[1 - t])
+	return out
+
+
+func _cpu_pick_goal(t: int) -> void:
+	var grid: Array = _occupancy().grid
+	var best := 0.0
+	for g in _goal_options(t):
+		var val: float = GOALS[g].pts * pow(0.5, _goal_need(g, grid, t)) + randf()
+		if val > best:
+			best = val
+			goals[t] = g
+	_log("%s picks goal %s" % [TEAM_NAME[t], goals[t] if goals[t] != "" else "-"])
 
 
 # --- turn flow ---------------------------------------------------------------
@@ -456,10 +610,7 @@ func _place_gift(c: Vector2i, t: int) -> void:
 	# count it right away, even before it has landed
 	var grid: Array = _occupancy().grid
 	grid[c.y * COLS + c.x] = t
-	for k in 2:
-		var r := BoardSim.score_team(grid, values, COLS, ROWS, k)
-		scores[k] = r.total
-		lines[k] = r.lines
+	_score_grid(grid)
 	_log("gift to %s at %s | score %d - %d" % [TEAM_NAME[t], c, scores[0], scores[1]])
 
 
@@ -486,10 +637,13 @@ func _game_over() -> void:
 
 
 func _update_scores() -> void:
-	var grid: Array = _occupancy().grid
+	_score_grid(_occupancy().grid)
+
+
+func _score_grid(grid: Array) -> void:
 	for t in 2:
 		var r := BoardSim.score_team(grid, values, COLS, ROWS, t)
-		scores[t] = r.total
+		scores[t] = r.total + goal_points[t]
 		lines[t] = r.lines
 
 
@@ -628,7 +782,8 @@ func _power_for_distance(d: float) -> float:
 	return CALIB[-1][0]
 
 
-## Score lead plus a little credit for owning valuable cells (future lines).
+## Score lead plus a little credit for owning valuable cells (future lines) and for the
+## goal cards: full points if done (or stolen), a part of them for getting closer.
 func _board_value(grid: Array, t: int) -> float:
 	var val := float(BoardSim.score_team(grid, values, COLS, ROWS, t).total)
 	val -= BoardSim.score_team(grid, values, COLS, ROWS, 1 - t).total
@@ -637,6 +792,20 @@ func _board_value(grid: Array, t: int) -> float:
 			val += values[k] * 0.3
 		elif grid[k] == 1 - t:
 			val -= values[k] * 0.3
+	for k in 2:
+		if goals[k] == "":
+			continue
+		var won := _goal_winner(grid, k)
+		var gain := 0.0
+		if won != -1:
+			gain = _goal_points_for(k, won)
+		else:
+			won = k
+			var need := _goal_need(goals[k], grid, k)
+			var size: int = goal_cells[goals[k]][0].size()
+			if need < size:
+				gain = _goal_value(goals[k]) * 0.4 * (size - need) / size
+		val += gain if won == t else -gain
 	return val
 
 
@@ -706,6 +875,14 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	var mb := event as InputEventMouseButton
 	match state:
+		State.GOAL:
+			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+				for i in goal_choices.size():
+					if _card_rect(i).has_point(mouse):
+						goals[PLAYER] = goal_choices[i]
+						_log("%s picks goal %s" % [TEAM_NAME[PLAYER], goals[PLAYER]])
+						_start_place()
+						return
 		State.PLACE:
 			if not mb.pressed:
 				return
@@ -1318,6 +1495,16 @@ func _draw_panels() -> void:
 			_text(GIMMICK_NAME[choices[i]], r.position + Vector2(84, 30), 19, Color.WHITE)
 			_text(GIMMICK_DESC[choices[i]], r.position + Vector2(84, 56), 13, Color(1, 1, 1, 0.7))
 
+	elif state == State.GOAL:
+		_text("目的の札を選ぶ", Vector2(30, 272), 20, Color.WHITE)
+		for i in goal_choices.size():
+			_draw_goal_card(goal_choices[i], _card_rect(i), Color.WHITE, _card_rect(i).has_point(mouse))
+	else:
+		_text("このラウンドの目的", Vector2(30, 272), 20, Color.WHITE)
+		for t in 2:
+			if goals[t] != "":
+				_draw_goal_card(goals[t], _card_rect(t), TEAM_COLOR[t], false)
+
 	hud.draw_multiline_string(font, Vector2(24, 580), message, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 40, 17, -1, Color.WHITE)
 
 	var rules := "ルール\n" \
@@ -1327,9 +1514,10 @@ func _draw_panels() -> void:
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
 		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \
 		+ "・はずれたボールは消えて、相手が好きな空きマスにボールを置ける\n" \
+		+ "・毎ラウンド、目的の札を 1 枚ずつ選ぶ（負けている側が先）。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % GOAL_LAST_MULT \
 		+ "・毎ラウンド、お互いギミックを 1 つずつ置く（床でもマスの上でも OK）\n" \
 		+ "・R キーでやり直し / F1 でバウンド目安（デバッグ）"
-	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 14, -1, Color(1, 1, 1, 0.75))
+	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 13, -1, Color(1, 1, 1, 0.75))
 
 
 func _draw_team_box(t: int, r: Rect2) -> void:
@@ -1341,6 +1529,18 @@ func _draw_team_box(t: int, r: Rect2) -> void:
 	_text(str(scores[t]), r.position + Vector2(20, 96), 52, Color.WHITE)
 	_text("点", r.position + Vector2(20 + 32 * str(scores[t]).length(), 96), 20, Color(1, 1, 1, 0.7))
 	_text("残りボール %d" % shots_left[t], r.position + Vector2(r.size.x - 120, 96), 18, Color(1, 1, 1, 0.8))
+
+
+	if goals[t] != "" and state != State.OVER:
+		_text("札：%s +%d" % [GOALS[goals[t]].name, _goal_value(goals[t])], r.position + Vector2(130, 34), 15, Color("ffe066"))
+
+
+func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool) -> void:
+	hud.draw_rect(r, Color(col, 0.18 if hover else 0.08))
+	hud.draw_rect(r, Color("ffe066") if hover else Color(col, 0.4), false, 2.0)
+	_text(GOALS[goal].name, r.position + Vector2(16, 32), 20, Color.WHITE)
+	_text("+%d" % _goal_value(goal), r.position + Vector2(r.size.x - 62, 34), 24, Color("ffe066"))
+	_text(GOALS[goal].desc, r.position + Vector2(16, 60), 15, Color(1, 1, 1, 0.75))
 
 
 func _draw_gimmick_icon(type: String, c: Vector2) -> void:
@@ -1406,6 +1606,9 @@ func _run_mousebot() -> void:
 		await _wait(0.3)
 		_log("mousebot: %s" % State.keys()[state])
 		match state:
+			State.GOAL:
+				await _snap("goal_pick")  # before the click closes the cards
+				_bot_click(_card_rect(goal_choices.size() - 1).get_center(), MOUSE_BUTTON_LEFT)
 			State.PLACE:
 				_bot_click(_card_rect(CHOICES - 1).get_center(), MOUSE_BUTTON_LEFT)
 				_bot_click(_proj(Vector3(1.0, 0, -5.0)), MOUSE_BUTTON_RIGHT)  # rotate once
