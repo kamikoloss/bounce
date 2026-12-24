@@ -30,6 +30,10 @@ const TEAM_COLOR := [Color("ff6b5b"), Color("4aa8ff")]
 const BALL_R := 0.12
 const CAMERA_AT := Vector3(4.2, 8.6, 6.6)   # off to the right, so the height of a hop shows
 const CAMERA_LOOK := Vector3(0.2, 0.6, -4.2)
+# while a ball rolls, the camera moves in and follows it
+const ZOOM_NEAR := 0.3           # how far it goes toward the ball (0..1)
+const ZOOM_TURN := 0.75          # and how much it turns to look at it (0..1)
+const ZOOM_RATE := 4.0           # how fast it moves in and out (per second)
 const CELL := 1.0
 const COLS := 5
 const ROWS := 5
@@ -206,6 +210,8 @@ var shots_taken := 0
 var font: Font
 
 var camera: Camera3D
+var cam_zoom := 0.0                       # 0 = the whole table, 1 = close to the ball
+var cam_focus := HAND                      # follows the ball softly
 var hud: Control
 var hand_ball: MeshInstance3D
 var ball_mesh: SphereMesh
@@ -456,6 +462,7 @@ func _cpu_pick_goal(t: int) -> void:
 
 func _launch(v: Vector3, t: int) -> void:
 	_spawn_ball(HAND, v, t, false)
+	cam_focus = HAND
 	shots_left[t] -= 1
 	shots_taken += 1
 	roll_time = 0.0
@@ -789,6 +796,8 @@ func _cpu_turn(t: int) -> void:
 	if shot_dir != "":
 		await _wait(0.7)
 		_snap("flight")
+		await _wait(1.3)
+		_snap("landing")
 
 
 ## The throw that should reach a cell: (angle from straight ahead, power).
@@ -1514,6 +1523,7 @@ func _set_ghost(type: String, team := PLAYER) -> void:
 func _process(delta: float) -> void:
 	if state == State.AIM:
 		_update_aim(delta)
+	_move_camera(delta)
 	var waiting := -1
 	if state == State.AIM:
 		waiting = PLAYER
@@ -1532,6 +1542,16 @@ func _process(delta: float) -> void:
 		mouse = get_viewport().get_mouse_position()
 		mouse_w = _floor_point(mouse)
 	hud.queue_redraw()
+
+
+func _move_camera(delta: float) -> void:
+	var k := 1.0 - exp(-ZOOM_RATE * delta)
+	cam_zoom = lerpf(cam_zoom, 1.0 if state == State.ROLLING else 0.0, k)
+	if state == State.ROLLING and not balls[-1].out:
+		var p: Vector3 = (balls[-1].body as Node3D).global_position
+		cam_focus = cam_focus.lerp(Vector3(p.x, maxf(p.y, 0.0) * 0.5, p.z), k)  # half the height, so hops don't shake it
+	camera.position = CAMERA_AT.lerp(cam_focus, ZOOM_NEAR * cam_zoom)
+	camera.look_at(CAMERA_LOOK.lerp(cam_focus, ZOOM_TURN * cam_zoom))
 
 
 func _proj(p: Vector3) -> Vector2:
@@ -1585,7 +1605,7 @@ func _draw_aim() -> void:
 	if aim_step == Aim.DIR:
 		return
 	var col := Color("ffe066").lerp(Color("ff4d4d"), aim_power)
-	var path := _predict(aim_v, 4 if show_debug else 1)
+	var path := _predict(aim_v, 4 if show_debug else 0)  # only up to the first bounce; more would give the answer away
 	for i in range(1, path.arcs.size()):
 		# the hop's shadow on the floor, so its height can be read from above
 		var a: Vector3 = path.arcs[i][0]
@@ -1625,23 +1645,21 @@ func _draw_gauges() -> void:
 		_text(g[2], r.position + Vector2(-6, -8), 17, Color.WHITE if on else Color(1, 1, 1, 0.6))
 
 
-## The aimed throw seen from the side at true angles: how it drops and how it bounces up.
+## The aimed throw seen from the side at true angles, up to the first bounce.
 func _draw_side_view() -> void:
 	var r := SIDE_VIEW
-	var path := _predict(aim_v, 1)
-	var end: Vector3 = path.arcs[1][-1]
-	var length := Vector2(end.x - HAND.x, end.z - HAND.z).length()
+	var path := _predict(aim_v, 0)
+	var fall: PackedVector3Array = path.arcs[0]
+	var length := Vector2(fall[-1].x - HAND.x, fall[-1].z - HAND.z).length()
 	var s := minf((r.size.x - 40.0) / length, (r.size.y - 44.0) / (HAND.y + MAX_LOFT * MAX_LOFT / (2.0 * GRAVITY)))
 	var ground := r.end.y - 10.0
 	hud.draw_rect(r, Color(0, 0, 0, 0.35))
 	hud.draw_line(Vector2(r.position.x, ground), Vector2(r.end.x, ground), Color("3f9068"), 3.0)
-	for i in 2:
-		var pts := PackedVector2Array()
-		for p in path.arcs[i]:
-			pts.append(Vector2(r.position.x + 20.0 + Vector2(p.x - HAND.x, p.z - HAND.z).length() * s, ground - (p.y - BALL_R) * s))
-		hud.draw_polyline(pts, Color.WHITE if i == 1 else Color("ffe066").lerp(Color("ff4d4d"), aim_power), 3.0)
-		if i == 0:
-			hud.draw_circle(pts[0], 5.0, TEAM_COLOR[current_team])
+	var pts := PackedVector2Array()
+	for p in fall:
+		pts.append(Vector2(r.position.x + 20.0 + Vector2(p.x - HAND.x, p.z - HAND.z).length() * s, ground - (p.y - BALL_R) * s))
+	hud.draw_polyline(pts, Color("ffe066").lerp(Color("ff4d4d"), aim_power), 3.0)
+	hud.draw_circle(pts[0], 5.0, TEAM_COLOR[current_team])
 	_text("落ちる角度 %d°　跳ねる角度 %d°" % [roundi(path["in"]), roundi(path["out"])], r.position + Vector2(10, 20), 14, Color.WHITE)
 
 
@@ -1736,7 +1754,7 @@ func _draw_panels() -> void:
 	hud.draw_multiline_string(font, Vector2(24, msg_y), message, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 40, 17, -1, Color.WHITE)
 
 	var rules := "ルール\n" \
-		+ "・向き、強さ、高さの順にクリックで決めて投げる。ボールは手前の床に落ちて、ポンポン跳ねながら奥のマスへ飛んでいく。線は最初に落ちて跳ねるところまでの軌道\n" \
+		+ "・向き、強さ、高さの順にクリックで決めて投げる。ボールは手前の床に落ちて、ポンポン跳ねながら奥のマスへ飛んでいく。線は最初に落ちるところまで\n" \
 		+ "・マスはお皿になっていて、真ん中のカップに入ると収まる。床で 1 回も跳ねずに入ったら「ノーバウンド」で無効\n" \
 		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \

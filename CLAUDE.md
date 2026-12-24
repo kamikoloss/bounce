@@ -32,8 +32,9 @@ There are two versions:
   speed) and height (`MAX_LOFT`, upward speed). Clicks go through `_aim_click`, every frame through
   `_update_aim`. The ball starts high (`HAND` y) and drops onto the floor in front; the camera
   (`CAMERA_AT`) looks from the side a bit so that drop shows. `_predict` repeats the physics
-  numbers to draw the fall, the first hop and the side view with its angles (F1: more hops), so
-  change it together with the physics. A ball must touch the floor (`meta "floor"`) before it
+  numbers to draw the path, so change both together. Only the part up to the first bounce is shown: the owner found the hop
+  after it gave the answer away (F1 shows more hops for debugging). After a throw the camera moves
+  in and follows the ball (`_move_camera`). A ball must touch the floor (`meta "floor"`) before it
   counts on the grid, else `MISS_NOBOUNCE`.
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
   pop) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D turned only while rolling.
