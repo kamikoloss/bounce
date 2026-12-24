@@ -44,12 +44,14 @@ There are two versions:
   Ownership comes from where balls rest (`_occupancy`); balls stay physical between shots.
 - Miss bonus: the opponent places a ball in one of `GIFT_CHOICES` (3) random empty cells
   (`gift_cells`, highlighted for both sides). The 2D version still offers every empty cell.
-- Goal cards (`GOALS`, 3D only): `State.GOAL` comes before `PLACE`; the side behind picks first.
+- Goal cards (`GOALS`, 20 kinds, 3D only; each side is offered 3 random ones): `State.GOAL` comes before `PLACE`; the side behind picks first.
   Scored in `_end_round`: own card done = its points, else the opponent steals half if their
   balls make the shape. Doubled in the last round. These points live in `goal_points`, because
   `scores` is recomputed from the board after every shot. The CPU sees cards through
   `_board_value`, so it both aims and places gifts for them. To add a card: an entry in `GOALS`
-  plus its cell sets in `_build_goal_cells`. Cards tend to widen the leader's gap, so check
+  plus either an example in `GOAL_SHAPES` (turned and mirrored copies count, unless in `GOAL_FIXED`)
+  or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that.
+  Card points follow how often the CPU finished each one when picking at random. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
 - CPU: picks a target cell (`_cpu_pick_target`), aims straight at it and picks the power from
   `CALIB` (measured distance per power). It always throws at `CPU_TILT` angle, which

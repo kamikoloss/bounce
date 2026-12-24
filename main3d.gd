@@ -118,11 +118,47 @@ const MISS_MARK_MSEC := 2500
 
 # goal cards: each side holds one per round, face up. Reaching your own pays "pts"; if you
 # don't but the opponent's balls do, they steal GOAL_STEAL of it. The last round pays more.
+# "pts" follow how often the CPU finished each card in autoplay (corner 87%, diamond 10%).
 const GOALS := {
-	"far": {"name": "おく狙い", "desc": "奥の 2 段のどこかに 1 つ", "pts": 6},
+	"far": {"name": "おく狙い", "desc": "奥の 2 段のどこかに 1 つ", "pts": 3},
+	"corner": {"name": "すみっこ", "desc": "四隅のどこかに 1 つ", "pts": 3},
+	"center": {"name": "ど真ん中", "desc": "真ん中のマスに 1 つ", "pts": 5},
+	"gold": {"name": "おたから", "desc": "数字が 3 のマスに 2 つ", "pts": 6},
+	"left": {"name": "ひだり固め", "desc": "左の 2 列に 3 つ", "pts": 6},
+	"right": {"name": "みぎ固め", "desc": "右の 2 列に 3 つ", "pts": 6},
+	"rim": {"name": "ふちどり", "desc": "外側のマスに 4 つ", "pts": 5},
+	"keima": {"name": "桂馬とび", "desc": "2 マス先の 1 つ横に、計 2 つ", "pts": 5},
+	"ends": {"name": "りょうはし", "desc": "同じ列か段の両端に 2 つ", "pts": 5},
+	"row": {"name": "よこ三連", "desc": "横に 3 つ続ける", "pts": 6},
+	"col": {"name": "たて三連", "desc": "縦に 3 つ続ける", "pts": 8},
+	"slant": {"name": "ななめ", "desc": "斜めに 3 つ続ける", "pts": 8},
+	"stones": {"name": "とびいし", "desc": "縦か横に 1 マスおきで 3 つ", "pts": 9},
 	"hook": {"name": "カギ型", "desc": "L 字の形に 3 つ", "pts": 6},
-	"four": {"name": "リーチ", "desc": "縦か横に 4 つ続ける", "pts": 6},
+	"vee": {"name": "ブイの字", "desc": "V 字の形に 3 つ", "pts": 7},
+	"four": {"name": "リーチ", "desc": "縦か横に 4 つ続ける", "pts": 9},
+	"square": {"name": "しかく", "desc": "2x2 の四角に 4 つ", "pts": 8},
+	"tee": {"name": "ティーの字", "desc": "T 字の形に 4 つ", "pts": 7},
+	"zigzag": {"name": "いなずま", "desc": "Z 字の形に 4 つ", "pts": 7},
+	"diamond": {"name": "ダイヤ", "desc": "1 マスを囲む上下左右に 4 つ", "pts": 10},
 }
+## Cards that are a shape: one example each. Every turned and mirrored copy that fits on the
+## board counts, except for the ones in GOAL_FIXED, which count only the way they are.
+const GOAL_SHAPES := {
+	"keima": [Vector2i(0, 0), Vector2i(1, 2)],
+	"ends": [Vector2i(0, 0), Vector2i(4, 0)],
+	"row": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(2, 0)],
+	"col": [Vector2i(0, 0), Vector2i(0, 1), Vector2i(0, 2)],
+	"slant": [Vector2i(0, 0), Vector2i(1, 1), Vector2i(2, 2)],
+	"stones": [Vector2i(0, 0), Vector2i(2, 0), Vector2i(4, 0)],
+	"hook": [Vector2i(0, 0), Vector2i(0, 1), Vector2i(1, 1)],
+	"vee": [Vector2i(0, 0), Vector2i(1, 1), Vector2i(2, 0)],
+	"four": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(2, 0), Vector2i(3, 0)],
+	"square": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1), Vector2i(1, 1)],
+	"tee": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(2, 0), Vector2i(1, 1)],
+	"zigzag": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(1, 1), Vector2i(2, 1)],
+	"diamond": [Vector2i(1, 0), Vector2i(0, 1), Vector2i(2, 1), Vector2i(1, 2)],
+}
+const GOAL_FIXED := ["row", "col"]
 const GOAL_STEAL := 0.5
 const GOAL_LAST_MULT := 2
 const GOAL_MAX_NEED := 3         # cards that need more new balls than this are not offered
@@ -165,7 +201,7 @@ var scores := [0, 0]             # lines on the board + goal_points
 var goal_points := [0, 0]        # won with goal cards so far; unlike lines, never lost again
 var goals := ["", ""]            # each side's card this round ("" = none)
 var goal_choices: Array = []     # what the player can pick from right now
-var goal_cells := {}             # card -> every set of cells that completes it
+var goal_ways := {}              # card -> every way to do it: {"cells": [Vector2i], "n": balls needed there}
 var lines := [[], []]
 var gift_queue: Array[int] = []
 var gift_cells: Array[Vector2i] = []       # the cells on offer for the gift being placed
@@ -240,7 +276,6 @@ func _ready() -> void:
 	sf.font_names = PackedStringArray(["Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans CJK JP", "sans-serif"])
 	font = sf
 	randomize()
-	_build_goal_cells()
 	_build_world()
 	if calib:
 		_run_calibration()
@@ -262,6 +297,7 @@ func new_game() -> void:
 	for i in COLS * ROWS:
 		values.append([1, 1, 1, 2, 2, 3].pick_random())
 	_paint_grid()
+	_build_goal_ways()
 	scores = [0, 0]
 	goal_points = [0, 0]
 	goals = ["", ""]
@@ -375,42 +411,68 @@ func _end_round() -> void:
 
 # --- goal cards --------------------------------------------------------------
 
-func _build_goal_cells() -> void:
-	var far := []
-	var hook := []
-	var four := []
-	for y in ROWS:
-		for x in COLS:
-			var c := Vector2i(x, y)
-			if y < 2:  # row 0 is the far edge
-				far.append([c])
-			if x + 1 < COLS and y + 1 < ROWS:
-				# an L is a 2x2 block with one corner left out
-				var block := [c, c + Vector2i(1, 0), c + Vector2i(0, 1), c + Vector2i(1, 1)]
-				for skip in 4:
-					var l := block.duplicate()
-					l.remove_at(skip)
-					hook.append(l)
-			for d in [Vector2i(1, 0), Vector2i(0, 1)]:
-				var e: Vector2i = c + d * 3
-				if e.x < COLS and e.y < ROWS:
-					four.append([c, c + d, c + d * 2, e])
-	goal_cells = {"far": far, "hook": hook, "four": four}
+## Per game, because one card depends on the cell values.
+func _build_goal_ways() -> void:
+	goal_ways.clear()
+	_add_goal_zone("far", 1, func(c: Vector2i): return c.y < 2)  # row 0 is the far edge
+	_add_goal_zone("corner", 1, func(c: Vector2i): return c.x % (COLS - 1) == 0 and c.y % (ROWS - 1) == 0)
+	_add_goal_zone("center", 1, func(c: Vector2i): return c == Vector2i(COLS / 2, ROWS / 2))
+	_add_goal_zone("gold", 2, func(c: Vector2i): return values[c.y * COLS + c.x] == 3)
+	_add_goal_zone("left", 3, func(c: Vector2i): return c.x < 2)
+	_add_goal_zone("right", 3, func(c: Vector2i): return c.x >= COLS - 2)
+	_add_goal_zone("rim", 4, func(c: Vector2i): return c.x % (COLS - 1) == 0 or c.y % (ROWS - 1) == 0)
+	for goal in GOAL_SHAPES:
+		goal_ways[goal] = _shape_ways(GOAL_SHAPES[goal], goal in GOAL_FIXED)
+
+
+## A card done with any n balls inside a zone.
+func _add_goal_zone(goal: String, n: int, inside: Callable) -> void:
+	var cells := []
+	for k in COLS * ROWS:
+		var c := Vector2i(k % COLS, k / COLS)
+		if inside.call(c):
+			cells.append(c)
+	goal_ways[goal] = [{"cells": cells, "n": n}]
+
+
+## Every place on the board where a shape fits, turned and mirrored too unless fixed.
+func _shape_ways(shape: Array, fixed: bool) -> Array:
+	var ways := []
+	var seen := {}
+	for turn in (1 if fixed else 8):
+		var turned := []
+		for c: Vector2i in shape:
+			if turn >= 4:
+				c.x = -c.x
+			for k in turn % 4:
+				c = Vector2i(-c.y, c.x)
+			turned.append(c)
+		for y in range(-ROWS, ROWS * 2):
+			for x in range(-COLS, COLS * 2):
+				var cells := turned.map(func(c: Vector2i): return c + Vector2i(x, y))
+				if not cells.all(func(c: Vector2i): return Rect2i(0, 0, COLS, ROWS).has_point(c)):
+					continue
+				cells.sort()
+				if not seen.has(cells):
+					seen[cells] = true
+					ways.append({"cells": cells, "n": cells.size()})
+	return ways
 
 
 ## How many more balls team t needs for this card (0 = done, GOAL_NEVER = blocked).
 func _goal_need(goal: String, grid: Array, t: int) -> int:
 	var best := GOAL_NEVER
-	for cells in goal_cells[goal]:
-		var need := 0
-		for c in cells:
-			var own: int = grid[c.y * COLS + c.x]
-			if own == 1 - t:
-				need = GOAL_NEVER
-				break
-			if own == -1:
-				need += 1
-		best = mini(best, need)
+	for way in goal_ways[goal]:
+		var own := 0
+		var free := 0
+		for c in way.cells:
+			var k: int = grid[c.y * COLS + c.x]
+			if k == t:
+				own += 1
+			elif k == -1:
+				free += 1
+		if own + free >= way.n:
+			best = mini(best, maxi(way.n - own, 0))
 	return best
 
 
@@ -432,17 +494,16 @@ func _goal_points_for(t: int, winner: int) -> int:
 
 
 ## Cards team t can pick: nobody has it done already, and it is within reach.
-## The two sides hold different cards unless only one card is left.
+## CHOICES of them at random, and never the card the other side holds.
 func _goal_options(t: int) -> Array:
 	var grid: Array = _occupancy().grid
 	var out := []
 	for g in GOALS:
 		var need := _goal_need(g, grid, t)
-		if need > 0 and need <= GOAL_MAX_NEED and _goal_need(g, grid, 1 - t) > 0:
+		if g != goals[1 - t] and need > 0 and need <= GOAL_MAX_NEED and _goal_need(g, grid, 1 - t) > 0:
 			out.append(g)
-	if out.size() > 1:
-		out.erase(goals[1 - t])
-	return out
+	out.shuffle()
+	return out.slice(0, CHOICES)
 
 
 func _cpu_pick_goal(t: int) -> void:
@@ -925,7 +986,7 @@ func _board_value(grid: Array, t: int) -> float:
 		else:
 			won = k
 			var need := _goal_need(goals[k], grid, k)
-			var size: int = goal_cells[goals[k]][0].size()
+			var size: int = goal_ways[goals[k]][0].n
 			if need < size:
 				gain = _goal_value(goals[k]) * 0.4 * (size - need) / size
 		val += gain if won == t else -gain
@@ -1805,7 +1866,7 @@ func _draw_panels() -> void:
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
 		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \
 		+ "・はずれたボールは消えて、相手がランダムに光る空きマス %d つから 1 つ選んでボールを置ける\n" % GIFT_CHOICES \
-		+ "・毎ラウンド、目的の札を 1 枚ずつ選ぶ（負けている側が先）。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % GOAL_LAST_MULT \
+		+ "・毎ラウンド、%d 種類の札からランダムに出る 3 枚のうち、目的の札を 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % [GOALS.size(), GOAL_LAST_MULT] \
 		+ "・毎ラウンド、お互いギミックを 1 つずつ置く（床でもマスの上でも OK）\n" \
 		+ "・R キーでやり直し / F1 でバウンド目安（デバッグ）"
 	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 13, -1, Color(1, 1, 1, 0.75))
@@ -1829,9 +1890,24 @@ func _draw_team_box(t: int, r: Rect2) -> void:
 func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool) -> void:
 	hud.draw_rect(r, Color(col, 0.18 if hover else 0.08))
 	hud.draw_rect(r, Color("ffe066") if hover else Color(col, 0.4), false, 2.0)
-	_text(GOALS[goal].name, r.position + Vector2(16, 32), 20, Color.WHITE)
+	_draw_goal_map(goal, r.position + Vector2(12, 12))
+	_text(GOALS[goal].name, r.position + Vector2(80, 32), 20, Color.WHITE)
 	_text("+%d" % _goal_value(goal), r.position + Vector2(r.size.x - 62, 34), 24, Color("ffe066"))
-	_text(GOALS[goal].desc, r.position + Vector2(16, 60), 15, Color(1, 1, 1, 0.75))
+	_text(GOALS[goal].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
+
+
+## The board in small (far edge up), with the card's zone lit up or an example of its shape.
+func _draw_goal_map(goal: String, at: Vector2) -> void:
+	var cells: Array = goal_ways[goal][0].cells
+	if goal in GOAL_SHAPES:
+		var size := Vector2i.ZERO
+		for c in GOAL_SHAPES[goal]:
+			size = size.max(c + Vector2i.ONE)
+		cells = GOAL_SHAPES[goal].map(func(c: Vector2i): return c + (Vector2i(COLS, ROWS) - size) / 2)
+	for k in COLS * ROWS:
+		var c := Vector2i(k % COLS, k / COLS)
+		var on: bool = c in cells
+		hud.draw_rect(Rect2(at + Vector2(c) * 11.0, Vector2(10, 10)), Color("ffe066") if on else Color(1, 1, 1, 0.13))
 
 
 func _draw_gimmick_icon(type: String, c: Vector2) -> void:
