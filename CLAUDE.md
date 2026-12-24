@@ -28,10 +28,13 @@ There are two versions:
 - Grid: one mesh of 25 cells built in rings (cup floor, cup wall, dish, square edge) in
   `_add_cell`; the same mesh is the trimesh collision. Rebuilt per game (`_paint_grid`) for
   the cell-value colors. Triangles are wound by `_tri` from the wanted normal.
-- Throw: level, with forward speed by power (`MIN_SPEED`..`MAX_SPEED`); it drops onto the floor in
-  front. `_predict` repeats the physics numbers to draw the fall, the first hop and the side view
-  with its angles (F1: more hops), so change it together with the physics. A ball must touch the
-  floor (`meta "floor"`) before it counts on the grid, else `MISS_NOBOUNCE`.
+- Throw: three clicks (`aim_step`): direction by mouse, then two swinging gauges, power (forward
+  speed) and height (`MAX_LOFT`, upward speed). Clicks go through `_aim_click`, every frame through
+  `_update_aim`. The ball starts high (`HAND` y) and drops onto the floor in front; the camera
+  (`CAMERA_AT`) looks from the side a bit so that drop shows. `_predict` repeats the physics
+  numbers to draw the fall, the first hop and the side view with its angles (F1: more hops), so
+  change it together with the physics. A ball must touch the floor (`meta "floor"`) before it
+  counts on the grid, else `MISS_NOBOUNCE`.
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
   pop) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D turned only while rolling.
   Gimmicks can't go near the hand (`PLACE_MAX`), or a spinner there bats every shot away.
@@ -47,7 +50,8 @@ There are two versions:
   plus its cell sets in `_build_goal_cells`. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
 - CPU: picks a target cell (`_cpu_pick_target`), aims straight at it and picks the power from
-  `CALIB` (measured distance per power). Re-measure with `--calib` after changing physics.
+  `CALIB` (measured distance per power). It always throws at `CPU_LOFT` height, which
+  `CALIB` is measured at. Re-measure with `--calib` after changing physics (`--loft 0..1` for others).
   Physics is chaotic on the grid, so the CPU's aim is only roughly right; that's intended.
   It acts its moves out with its own cursor (`_cpu_turn`, `_cpu_place`, `_cpu_consider` through
   `_animate`); fast autoplay skips the acting. The owner finds the CPU's strength just right.
@@ -65,7 +69,7 @@ Godot is not on PATH; it is the Steam build:
   With `--fixed-fps 60` before `--path` it runs as fast as the machine can (~2 s).
 - `Engine.time_scale` stretches the physics step too, so the tick rate is raised with it (`FAST`).
 - Human pacing: add `--realtime`.
-- Your side played through real mouse events (goal card, drag, card click, rotate, placement, gift click):
+- Your side played through real mouse events (goal card, three-click throw, card click, rotate, placement, gift click):
   `godot --headless --path . -- --mousebot` (real time, ~2-3 min)
 - Screenshots: run with a window and `--shots <dir>`, e.g.
   `godot --path . -- --autoplay --realtime --shots C:/tmp/shots` or `-- --mousebot --shots ...`

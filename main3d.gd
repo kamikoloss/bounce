@@ -1,8 +1,9 @@
 extends Node3D
 ## bounce 3D — the same game as main.gd, with real 3D physics (RigidBody3D, Jolt).
 ##
-## Pull back and release: the ball is thrown forward, drops to the floor in front and
-## hops on lightly like a ping-pong ball toward the 5x5 grid far away.
+## Point at a direction, then stop two swinging gauges (power, height) with well-timed
+## clicks: the ball drops from up high to the floor in front and hops on lightly like a
+## ping-pong ball toward the 5x5 grid far away.
 ## Every cell is a shallow dish with a cup in the middle; balls rattle in and settle.
 ## Every horizontal or vertical line of 2+ of your balls scores the sum of its cells;
 ## a full row or column is a BINGO (x3). A miss lets the opponent place
@@ -27,6 +28,8 @@ const TEAM_COLOR := [Color("ff6b5b"), Color("4aa8ff")]
 
 # --- table geometry (meters) -------------------------------------------------
 const BALL_R := 0.12
+const CAMERA_AT := Vector3(4.2, 8.6, 6.6)   # off to the right, so the height of a hop shows
+const CAMERA_LOOK := Vector3(0.2, 0.6, -4.2)
 const CELL := 1.0
 const COLS := 5
 const ROWS := 5
@@ -37,7 +40,7 @@ const TABLE_HALF_W := 3.5        # the table is wider than the grid: room for bo
 const TABLE_NEAR := 1.8          # near edge, behind the hand; the only edge with a rail
 const TABLE_THICK := 0.3
 const RAIL_H := 0.15
-const HAND := Vector3(0.0, 1.0, 1.0)
+const HAND := Vector3(0.0, 2.4, 1.0)   # up high, so the drop can be seen
 
 # cups: each cell is a shallow dish (DISH_R, DISH_D) with a cup (CUP_R, CUP_D) in its middle
 const CUP_R := 0.25
@@ -62,8 +65,9 @@ const FIELD_BOUNCE := 0.88       # ping-pong hops on the open floor
 const FIELD_FRICTION := 0.15     # low, so a bounce keeps most of the forward speed
 const GRID_BOUNCE := 0.45        # the grid is duller, so balls lose energy and drop into cups
 const GRID_FRICTION := 0.6
-const MIN_SPEED := 3.5           # forward speed at 0% power
-const MAX_SPEED := 9.0           # and at 100%
+const MIN_SPEED := 2.5           # forward speed at 0% power
+const MAX_SPEED := 7.5           # and at 100%
+const MAX_LOFT := 6.0            # upward speed at 100% height; 0% is thrown level
 const OUT_Y := -1.5              # below this, a ball has fallen off the table
 const REST_SPEED := 0.06
 const REST_SPIN := 0.8
@@ -121,28 +125,30 @@ const GOAL_NEVER := 99
 const POP_MSEC := 700
 
 # --- aiming ------------------------------------------------------------------
-const MAX_DRAG := 2.2            # meters of pull on the floor = 100%
-const MIN_DRAG := 0.12
+enum Aim { DIR, POWER, LOFT }    # the steps of a throw, one click each
+const GAUGE_SEC := 0.9           # a gauge swings from empty to full in this time, then back
+const MAX_AIM_DEG := 35.0        # how far to the side a throw can point
+const POWER_GAUGE := Rect2(440, 676, 400, 22)
+const LOFT_GAUGE := Rect2(900, 470, 22, 200)
 const SIDE_VIEW := Rect2(16, 588, PANEL_W - 32, 118)
 const PANEL_W := 330.0          # side panels; the table is seen between them
 
 # --- CPU ---------------------------------------------------------------------
 const CPU_AIM_ERROR_DEG := 2.0
 const CPU_POWER_ERROR := 0.03
+const CPU_LOFT := 0.5            # it always goes for this height, which CALIB is measured at
 # the CPU acts its moves out with its own cursor; how long each part takes
-const CPU_REACH_SEC := 0.35      # to the ball, before pulling back
-const CPU_PULL_SEC := 0.4        # pulls toward a cell it doesn't take in the end
-const CPU_SETTLE_SEC := 0.45     # changes its mind to the real target
-const CPU_HOLD_SEC := 0.2        # holds still, then lets go
+const CPU_REACH_SEC := 0.3       # points at a cell it doesn't take in the end
+const CPU_SETTLE_SEC := 0.35     # changes its mind to the real target
+const CPU_HOLD_SEC := 0.15       # pause after each stopped gauge
 const CPU_HOVER_SEC := 0.3       # per spot it considers for a gimmick or a bonus ball
-const CPU_GRAB := Vector2(0.0, -0.8)   # where its pull starts (x, z), so the whole pull is in view
 const CPU_REST := Vector2(3.0, -2.0)   # where its cursor comes in from
 const MISS_GIFT_VALUE := 5.0
 ## Where a straight shot ends up, from --calib runs: [power, distance from the hand along
 ## the throw]. The CPU interpolates this to pick a power for a target distance.
 const CALIB_THROWS := 12
 const CALIB := [
-	[0.08, 7.4], [0.3, 8.1], [0.45, 8.6], [0.7, 9.6], [0.85, 10.2], [0.95, 10.9], [1.0, 11.5],
+	[0.1, 7.4], [0.25, 7.8], [0.36, 8.5], [0.5, 9.1], [0.6, 9.8], [0.7, 10.4], [0.8, 11.5],
 ]
 
 var values: Array = []
@@ -169,11 +175,13 @@ var balls: Array[Dictionary] = []
 ## Every gimmick: {"type": String, "team": int, "node": Node3D, "pos": Vector2 (x, z), "rot": float}
 var gimmicks: Array[Dictionary] = []
 
-var dragging := false
-var drag_start_w := Vector2.ZERO           # floor point (x, z) where the drag started
+var aim_step := Aim.DIR
+var aim_dir := Vector2(0, -1)              # on the floor (x, z)
+var aim_loft := 0.0
+var gauge_t := 0.0                         # how long the current gauge has been swinging, in swings
 var mouse := Vector2.ZERO                  # on screen
 var mouse_w := Vector2.ZERO                # the floor point under the mouse (x, z)
-var aim_v := Vector3.ZERO                  # the shot being aimed (player drag, or the CPU's choice)
+var aim_v := Vector3.ZERO                  # the throw as set so far (by the player or the CPU); zero = nobody is aiming
 var aim_power := 0.0
 var cpu_cursor := Vector2.INF              # the CPU's cursor on the floor (x, z); INF = hidden
 var show_debug := false                    # F1: show a rough guess of the next bounces too
@@ -258,7 +266,6 @@ func new_game() -> void:
 	gift_queue.clear()
 	gift_cells.clear()
 	shots_taken = 0
-	dragging = false
 	aim_v = Vector3.ZERO
 	cpu_cursor = Vector2.INF
 	miss_marks.clear()
@@ -323,7 +330,7 @@ func next_turn() -> void:
 	current_team = turn_order[turn_i]
 	if current_team == PLAYER and not autoplay:
 		state = State.AIM
-		message = "あなたの番。ドラッグで引っ張って、離すと投げる！\n線のとおりに落ちて跳ねるよ"
+		_start_aim()
 	else:
 		_cpu_turn(current_team)
 
@@ -753,23 +760,32 @@ func _cpu_turn(t: int) -> void:
 	var target := _cpu_pick_target(t)
 	var aim := _cpu_aim_at(target)
 	var power := clampf(aim.y + randf_range(-CPU_POWER_ERROR, CPU_POWER_ERROR), 0.0, 1.0)
+	var loft := CPU_LOFT + randf_range(-CPU_POWER_ERROR, CPU_POWER_ERROR)
 	var angle := aim.x + deg_to_rad(randf_range(-CPU_AIM_ERROR_DEG, CPU_AIM_ERROR_DEG))
 	_log("%s aims at %s with %d%%" % [TEAM_NAME[t], target, roundi(power * 100.0)])
-	# act it out: reach for the ball, pull toward some other cell, then settle on the target
+	# act it out: point at some other cell, settle on the target, then stop both gauges
 	var cells := _empty_cells()
-	var other := _cpu_aim_at(cells.pick_random() if not cells.is_empty() else target)
-	if not await _animate(CPU_REACH_SEC, func(k): cpu_cursor = CPU_REST.lerp(CPU_GRAB, k)):
-		return
-	if not await _animate(CPU_PULL_SEC, func(k): _cpu_pull(other.x, other.y * k)):
+	var other := _cpu_aim_at(cells.pick_random() if not cells.is_empty() else target).x
+	aim_step = Aim.DIR
+	if not await _animate(CPU_REACH_SEC, func(k): _cpu_point(other, k)):
 		return
 	message = "%sの番：%d列目を狙ってる！" % [TEAM_NAME[t], target.x + 1]
-	if not await _animate(CPU_SETTLE_SEC, func(k): _cpu_pull(lerpf(other.x, angle, k), lerpf(other.y, power, k))):
+	if not await _animate(CPU_SETTLE_SEC, func(k): _cpu_point(lerpf(other, angle, k), 1.0)):
+		return
+	var dir := aim_dir
+	aim_step = Aim.POWER
+	if not await _animate(power * GAUGE_SEC, func(k): _set_aim(dir, k * power, 0.0), false):
+		return
+	if not await _animate(CPU_HOLD_SEC, func(_k): pass):
+		return
+	aim_step = Aim.LOFT
+	if not await _animate(loft * GAUGE_SEC, func(k): _set_aim(dir, power, k * loft), false):
 		return
 	_snap("cpu_aim")
-	if not await _animate(CPU_HOLD_SEC, func(_k): _cpu_pull(angle, power)):
+	if not await _animate(CPU_HOLD_SEC, func(_k): pass):
 		return
 	cpu_cursor = Vector2.INF
-	_launch(_shot_velocity(Vector2(0, -1).rotated(angle), power), t)
+	_launch(aim_v, t)
 	if shot_dir != "":
 		await _wait(0.7)
 		_snap("flight")
@@ -781,17 +797,16 @@ func _cpu_aim_at(c: Vector2i) -> Vector2:
 	return Vector2(Vector2(0, -1).angle_to(to), _power_for_distance(to.length()))
 
 
-## Shows the CPU pulling back for this throw.
-func _cpu_pull(angle: float, power: float) -> void:
+## Shows the CPU's cursor pointing this way; k < 1 while it is still coming in.
+func _cpu_point(angle: float, k: float) -> void:
 	var dir := Vector2(0, -1).rotated(angle)
-	aim_power = power
-	aim_v = _shot_velocity(dir, power)
-	cpu_cursor = CPU_GRAB - dir * power * MAX_DRAG
+	_set_aim(dir, 0.0, 0.0)
+	cpu_cursor = CPU_REST.lerp(Vector2(HAND.x, HAND.z) + dir * 5.0, k)
 
 
-## Runs step(0..1, eased) every frame for sec seconds. Returns false if the game was
-## restarted meanwhile. Fast autoplay jumps straight to the end.
-func _animate(sec: float, step: Callable) -> bool:
+## Runs step(0..1) every frame for sec seconds, eased or at an even speed. Returns false if
+## the game was restarted meanwhile. Fast autoplay jumps straight to the end.
+func _animate(sec: float, step: Callable, eased := true) -> bool:
 	if autoplay and not realtime:
 		step.call(1.0)
 		return true
@@ -801,8 +816,8 @@ func _animate(sec: float, step: Callable) -> bool:
 		await get_tree().process_frame
 		if id != game_id:
 			return false
-		t = minf(t + get_process_delta_time() / sec, 1.0)
-		step.call(smoothstep(0.0, 1.0, t))
+		t = minf(t + get_process_delta_time() / maxf(sec, 0.001), 1.0)
+		step.call(smoothstep(0.0, 1.0, t) if eased else t)
 	return true
 
 
@@ -968,10 +983,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.keycode == KEY_F1:
 			show_debug = not show_debug
 			return
-	if event is InputEventMouseMotion:
-		if dragging:
-			_update_aim()
-		return
+		if event.keycode == KEY_SPACE and state == State.AIM:
+			_aim_click()
+			return
 	if not event is InputEventMouseButton:
 		return
 	var mb := event as InputEventMouseButton
@@ -1003,18 +1017,10 @@ func _unhandled_input(event: InputEvent) -> void:
 					state = State.WAIT
 					_cpu_place_then_start()
 		State.AIM:
-			if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
-				dragging = true
-				drag_start_w = mouse_w
-				_update_aim()
-			elif mb.button_index == MOUSE_BUTTON_LEFT and dragging:
-				dragging = false
-				if aim_v != Vector3.ZERO:
-					_launch(aim_v, PLAYER)
-				aim_v = Vector3.ZERO
-			elif mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
-				dragging = false  # cancel the shot
-				aim_v = Vector3.ZERO
+			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+				_aim_click()
+			elif mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
+				_start_aim()  # start over
 		State.GIFT:
 			if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
 				var c := _cell_of(Vector3(mouse_w.x, 0.0, mouse_w.y))
@@ -1033,19 +1039,51 @@ func _cpu_place_then_start() -> void:
 		next_turn()
 
 
-func _update_aim() -> void:
-	var pull := drag_start_w - mouse_w
-	if pull.length() < MIN_DRAG:
-		aim_v = Vector3.ZERO
-		return
-	aim_power = clampf(pull.length() / MAX_DRAG, 0.0, 1.0)
-	aim_v = _shot_velocity(pull.normalized(), aim_power)
+func _start_aim() -> void:
+	aim_step = Aim.DIR
+	message = "あなたの番。まず向きを決めよう！\nマウスで向けてクリック（スペースでも OK）"
 
 
-## dir is on the floor (x, z). The ball is thrown level and just drops; power is forward speed.
-func _shot_velocity(dir: Vector2, power: float) -> Vector3:
+## One click: fixes the direction or stops the gauge, and goes on to the next step.
+func _aim_click() -> void:
+	match aim_step:
+		Aim.DIR:
+			aim_step = Aim.POWER
+			message = "強さのゲージをクリックで止めよう！\n右クリックで向きからやり直し"
+		Aim.POWER:
+			aim_step = Aim.LOFT
+			message = "高さのゲージをクリックで止めると投げる！\n高いほど大きく弾む"
+		Aim.LOFT:
+			_launch(aim_v, PLAYER)
+	gauge_t = 0.0
+
+
+## Every frame of the player's turn: follow the mouse, or swing the current gauge.
+func _update_aim(delta: float) -> void:
+	gauge_t += delta / GAUGE_SEC
+	var swing := pingpong(gauge_t, 1.0)
+	match aim_step:
+		Aim.DIR:
+			var to := _floor_point(get_viewport().get_mouse_position()) - Vector2(HAND.x, HAND.z)
+			var limit := deg_to_rad(MAX_AIM_DEG)
+			_set_aim(Vector2(0, -1).rotated(clampf(Vector2(0, -1).angle_to(to), -limit, limit)), 0.0, 0.0)
+		Aim.POWER:
+			_set_aim(aim_dir, swing, 0.0)
+		Aim.LOFT:
+			_set_aim(aim_dir, aim_power, swing)
+
+
+func _set_aim(dir: Vector2, power: float, loft: float) -> void:
+	aim_dir = dir
+	aim_power = power
+	aim_loft = loft
+	aim_v = _shot_velocity(dir, power, loft)
+
+
+## dir is on the floor (x, z). power sets the forward speed and loft the upward speed.
+func _shot_velocity(dir: Vector2, power: float, loft: float) -> Vector3:
 	var h := dir * lerpf(MIN_SPEED, MAX_SPEED, power)
-	return Vector3(h.x, 0.0, h.y)
+	return Vector3(h.x, MAX_LOFT * loft, h.y)
 
 
 ## The path of a throw until it has hopped `hops` times on open floor, with the same numbers
@@ -1111,9 +1149,9 @@ func _build_world() -> void:
 
 	camera = Camera3D.new()
 	camera.fov = 42.0
-	camera.position = Vector3(0.0, 11.5, 6.2)
+	camera.position = CAMERA_AT
 	add_child(camera)
-	camera.look_at(Vector3(0.0, 0.0, -4.0))
+	camera.look_at(CAMERA_LOOK)
 
 	ball_mesh = SphereMesh.new()
 	ball_mesh.radius = BALL_R
@@ -1167,6 +1205,16 @@ func _build_world() -> void:
 	spot.material_override = _mat(Color(1, 1, 1, 0.15), true)
 	spot.position = Vector3(HAND.x, 0.002, HAND.z)
 	add_child(spot)
+	# a post under the ball (looks only), to show how high up it starts
+	var post := MeshInstance3D.new()
+	var pmesh := CylinderMesh.new()
+	pmesh.top_radius = 0.16
+	pmesh.bottom_radius = 0.05
+	pmesh.height = HAND.y - BALL_R
+	post.mesh = pmesh
+	post.material_override = _mat(Color("8a5a35"))
+	post.position = Vector3(HAND.x, pmesh.height * 0.5, HAND.z)
+	add_child(post)
 
 	_build_grid()
 
@@ -1463,7 +1511,9 @@ func _set_ghost(type: String, team := PLAYER) -> void:
 
 # --- per-frame visuals ---------------------------------------------------------
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
+	if state == State.AIM:
+		_update_aim(delta)
 	var waiting := -1
 	if state == State.AIM:
 		waiting = PLAYER
@@ -1512,7 +1562,7 @@ func _draw_hud() -> void:
 	_draw_pops()
 	_draw_miss_marks()
 	_draw_panels()
-	if aim_v != Vector3.ZERO and (state == State.AIM or state == State.CPU_THINK):
+	if aim_v != Vector3.ZERO and aim_step != Aim.DIR and (state == State.AIM or state == State.CPU_THINK):
 		_draw_side_view()
 	_draw_cpu_cursor()
 	if show_debug:
@@ -1524,14 +1574,18 @@ func _draw_hud() -> void:
 
 
 func _draw_aim() -> void:
+	# the direction, as a dashed line on the floor up to the grid
+	var from := Vector2(HAND.x, HAND.z)
+	for k in 20:
+		var a := from + aim_dir * (0.5 + k * 0.6)
+		var b := a + aim_dir * 0.35
+		if b.y > GRID_Z0:
+			hud.draw_line(_proj(Vector3(a.x, 0.0, a.y)), _proj(Vector3(b.x, 0.0, b.y)), Color(1, 1, 1, 0.35), 3.0)
+	_draw_gauges()
+	if aim_step == Aim.DIR:
+		return
 	var col := Color("ffe066").lerp(Color("ff4d4d"), aim_power)
 	var path := _predict(aim_v, 4 if show_debug else 1)
-	# rubber band: how far it is pulled back
-	if dragging:
-		var pull := (drag_start_w - mouse_w).limit_length(MAX_DRAG)
-		hud.draw_line(_proj(Vector3(HAND.x, 0.0, HAND.z)), _proj(Vector3(HAND.x - pull.x, 0.0, HAND.z - pull.y)), Color(1, 1, 1, 0.35), 3.0)
-	elif cpu_cursor != Vector2.INF:
-		hud.draw_line(_proj(Vector3(CPU_GRAB.x, 0.0, CPU_GRAB.y)), _proj(Vector3(cpu_cursor.x, 0.0, cpu_cursor.y)), Color(1, 1, 1, 0.35), 3.0)
 	for i in range(1, path.arcs.size()):
 		# the hop's shadow on the floor, so its height can be read from above
 		var a: Vector3 = path.arcs[i][0]
@@ -1546,7 +1600,29 @@ func _draw_aim() -> void:
 		var ring := _proj_ring(Vector3(at.x, 0.0, at.z), 0.18)
 		ring.append(ring[0])
 		hud.draw_polyline(ring, col, 2.5)
-	_text("%d%%" % roundi(aim_power * 100.0), _proj(HAND) + Vector2(18, 6), 20, col)
+
+
+## The two gauges: the one that is swinging has a bright frame.
+func _draw_gauges() -> void:
+	var gauges := [[POWER_GAUGE, aim_power, "強さ", Aim.POWER], [LOFT_GAUGE, aim_loft, "高さ", Aim.LOFT]]
+	for g in gauges:
+		var r: Rect2 = g[0]
+		var on: bool = aim_step == g[3]
+		var fill := r
+		if r.size.x > r.size.y:
+			fill.size.x *= g[1]
+		else:
+			fill.size.y *= g[1]
+			fill.position.y = r.end.y - fill.size.y
+		hud.draw_rect(r, Color(0, 0, 0, 0.6))
+		hud.draw_rect(fill, Color("ffe066").lerp(Color("ff4d4d"), g[1]))
+		for q in range(1, 4):  # quarter marks, to time against
+			if r.size.x > r.size.y:
+				hud.draw_line(r.position + Vector2(r.size.x * q / 4.0, 0), r.position + Vector2(r.size.x * q / 4.0, r.size.y), Color(1, 1, 1, 0.3), 1.0)
+			else:
+				hud.draw_line(r.position + Vector2(0, r.size.y * q / 4.0), r.position + Vector2(r.size.x, r.size.y * q / 4.0), Color(1, 1, 1, 0.3), 1.0)
+		hud.draw_rect(r, Color.WHITE if on else Color(1, 1, 1, 0.35), false, 3.0 if on else 1.5)
+		_text(g[2], r.position + Vector2(-6, -8), 17, Color.WHITE if on else Color(1, 1, 1, 0.6))
 
 
 ## The aimed throw seen from the side at true angles: how it drops and how it bounces up.
@@ -1555,7 +1631,7 @@ func _draw_side_view() -> void:
 	var path := _predict(aim_v, 1)
 	var end: Vector3 = path.arcs[1][-1]
 	var length := Vector2(end.x - HAND.x, end.z - HAND.z).length()
-	var s := minf((r.size.x - 40.0) / length, (r.size.y - 44.0) / HAND.y)
+	var s := minf((r.size.x - 40.0) / length, (r.size.y - 44.0) / (HAND.y + MAX_LOFT * MAX_LOFT / (2.0 * GRAVITY)))
 	var ground := r.end.y - 10.0
 	hud.draw_rect(r, Color(0, 0, 0, 0.35))
 	hud.draw_line(Vector2(r.position.x, ground), Vector2(r.end.x, ground), Color("3f9068"), 3.0)
@@ -1660,7 +1736,7 @@ func _draw_panels() -> void:
 	hud.draw_multiline_string(font, Vector2(24, msg_y), message, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 40, 17, -1, Color.WHITE)
 
 	var rules := "ルール\n" \
-		+ "・引っ張って離すと、ボールが手前の床に落ちて、ポンポン跳ねながら奥のマスへ飛んでいく。線は最初に落ちて跳ねるところまでの軌道\n" \
+		+ "・向き、強さ、高さの順にクリックで決めて投げる。ボールは手前の床に落ちて、ポンポン跳ねながら奥のマスへ飛んでいく。線は最初に落ちて跳ねるところまでの軌道\n" \
 		+ "・マスはお皿になっていて、真ん中のカップに入ると収まる。床で 1 回も跳ねずに入ったら「ノーバウンド」で無効\n" \
 		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
 		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
@@ -1770,18 +1846,18 @@ func _run_mousebot() -> void:
 						_bot_click(_proj(p), MOUSE_BUTTON_LEFT)
 						break
 			State.AIM:
-				var from := _proj(Vector3(HAND.x, 0, HAND.z - 1.0))
-				var to := _proj(Vector3(HAND.x + randf_range(-0.3, 0.3), 0, HAND.z - 1.0 + randf_range(0.4, 1.6)))
-				_bot_button(from, true)
-				for k in 5:
-					var m := InputEventMouseMotion.new()
-					m.position = from.lerp(to, (k + 1) / 5.0)
-					m.global_position = m.position
-					get_viewport().push_input(m, true)
-					await get_tree().process_frame
-				_snap("player_aim")
-				await _wait(0.4)
-				_bot_button(to, false)
+				# point somewhere, then click three times: direction, power, height
+				var m := InputEventMouseMotion.new()
+				m.position = _proj(Vector3(randf_range(-2.0, 2.0), 0.0, -8.0))
+				m.global_position = m.position
+				get_viewport().push_input(m, true)
+				Input.warp_mouse(m.position)
+				_bot_click(m.position, MOUSE_BUTTON_LEFT)
+				await _wait(randf_range(0.2, 1.2))
+				_bot_click(m.position, MOUSE_BUTTON_LEFT)
+				await _wait(randf_range(0.1, 1.2))
+				await _snap("player_aim")
+				_bot_click(m.position, MOUSE_BUTTON_LEFT)
 			State.GIFT:
 				_bot_click(_proj(_cell_center3(gift_cells.pick_random())), MOUSE_BUTTON_LEFT)
 
@@ -1801,7 +1877,7 @@ func _bot_click(at: Vector2, button: MouseButton) -> void:
 
 
 ## --calib: throws straight shots at every power on an empty board and prints where they
-## end up, to fill in CALIB.
+## end up, to fill in CALIB. `--loft 0..1` tries another height than the CPU's.
 func _run_calibration() -> void:
 	values.clear()
 	for i in COLS * ROWS:
@@ -1809,13 +1885,15 @@ func _run_calibration() -> void:
 	_paint_grid()
 	await get_tree().physics_frame
 	var results := {}
+	var li := OS.get_cmdline_user_args().find("--loft")
+	var loft := float(OS.get_cmdline_user_args()[li + 1]) if li >= 0 else CPU_LOFT
 	for pi_ in 21:
 		var power := pi_ / 20.0
 		var dists := []
 		var outcome := {"cup": 0, "out": 0, "short": 0, "flat": 0}
 		for k in CALIB_THROWS:
 			var ang := deg_to_rad(randf_range(-6.0, 6.0))
-			var v := _shot_velocity(Vector2(0, -1).rotated(ang), power)
+			var v := _shot_velocity(Vector2(0, -1).rotated(ang), power, loft)
 			var b := _spawn_ball(HAND, v, 0, false)
 			roll_time = 0.0
 			rest_time = 0.0
