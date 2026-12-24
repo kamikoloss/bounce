@@ -20,7 +20,7 @@ There are two versions:
   runtime so the 2D version keeps 60 Hz. Bounce *adds up* between two bodies (ball + surface),
   so the ball's own bounce is 0 and each surface holds the whole value
   (`FIELD_BOUNCE` lively, `GRID_BOUNCE` dull so balls drop into cups).
-- Feel: the owner picked "ping-pong ball" (light, quick drop, small hops; no slam). It comes from
+- Feel: the owner picked "ping-pong ball" (light, quick drop, small hops). It comes from
   `GRAVITY` 22 on the balls, because the table is about 6x real size and 9.8 looks slow and heavy.
   Gimmick kicks are tuned for that gravity.
 - Jolt has no rolling resistance: `_track_balls` slows rolling balls (`ROLL_DECEL`) and their
@@ -28,13 +28,14 @@ There are two versions:
 - Grid: one mesh of 25 cells built in rings (cup floor, cup wall, dish, square edge) in
   `_add_cell`; the same mesh is the trimesh collision. Rebuilt per game (`_paint_grid`) for
   the cell-value colors. Triangles are wound by `_tri` from the wanted normal.
-- Throw: three clicks (`aim_step`): direction by mouse, then two swinging gauges, power (forward
-  speed) and height (`MAX_LOFT`, upward speed). Clicks go through `_aim_click`, every frame through
-  `_update_aim`. The ball starts high (`HAND` y) and drops onto the floor in front; the camera
-  (`CAMERA_AT`) looks from the side a bit so that drop shows. `_predict` repeats the physics
-  numbers to draw the path, so change both together. Only the part up to the first bounce is shown: the owner found the hop
-  after it gave the answer away (F1 shows more hops for debugging). After a throw the camera moves
-  in and follows the ball (`_move_camera`). A ball must touch the floor (`meta "floor"`) before it
+- Throw: three clicks (`aim_step`): direction by mouse, then two swinging gauges, angle (`MIN_TILT`
+  flat and far .. `MAX_TILT` steep and high) and power (speed along that arrow). The ball starts
+  high (`HAND` y) and is slammed DOWN onto the floor in front, which the owner asked for. Clicks go
+  through `_aim_click`, every frame through `_update_aim`. The camera (`CAMERA_AT`) looks from the
+  side a bit so the drop shows, and follows the ball after a throw (`_move_camera`). `_predict`
+  repeats the physics numbers to draw the arrow, so change both together. It ends at the first
+  bounce: the owner found the hops after it gave the answer away (F1 shows them for debugging).
+  A ball must touch the floor (`meta "floor"`) before it
   counts on the grid, else `MISS_NOBOUNCE`.
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
   pop) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D turned only while rolling.
@@ -51,11 +52,12 @@ There are two versions:
   plus its cell sets in `_build_goal_cells`. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
 - CPU: picks a target cell (`_cpu_pick_target`), aims straight at it and picks the power from
-  `CALIB` (measured distance per power). It always throws at `CPU_LOFT` height, which
-  `CALIB` is measured at. Re-measure with `--calib` after changing physics (`--loft 0..1` for others).
+  `CALIB` (measured distance per power). It always throws at `CPU_TILT` angle, which
+  `CALIB` is measured at. Re-measure with `--calib` after changing physics (`--tilt 0..1` for others).
   Physics is chaotic on the grid, so the CPU's aim is only roughly right; that's intended.
   It acts its moves out with its own cursor (`_cpu_turn`, `_cpu_place`, `_cpu_consider` through
-  `_animate`); fast autoplay skips the acting. The owner finds the CPU's strength just right.
+  `_animate`); fast autoplay skips the acting. The cursor wanders at random (`_cpu_wander`):
+  a fixed look-look-decide pattern felt fake to the owner. The owner finds the CPU's strength just right.
 
 ## 2D version (`main.gd`, `board_sim.gd`)
 - `BoardSim`: deterministic physics and scoring, no nodes. `BoardSim.score_team` and the miss
