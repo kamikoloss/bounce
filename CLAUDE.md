@@ -46,7 +46,12 @@ There are two versions:
   A ball must touch the floor (`meta "floor"`) before it
   counts on the grid, else `MISS_NOBOUNCE`.
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
-  pop) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D turned only while rolling.
+  pop, sticky floor, balloon) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D that turns all the time (the
+  owner didn't want moving gimmicks to stop between shots). Fan wind, magnet pull and the ring's boost work without
+  contact: `_apply_fields`, which skips balls below `FIELD_MIN_Y` so none leaves its cup.
+  Ten types; each round offers `CHOICES` (3) random ones. Three float (`AIR_Y`: balloon, ring, magnet) on a pole (`_add_pole`),
+  so that the player only picks a floor point; the owner asked for the pole. A new type needs an entry in `GIMMICK_TYPES`,
+  `GIMMICK_NAME`, `GIMMICK_DESC`, `_footprint`, `_make_gimmick` and `_draw_gimmick_icon`.
   Gimmicks can't go near the hand (`PLACE_MAX`), or a spinner there bats every shot away.
   No part of one may reach over a cell (`_footprint` in `_can_place`); the owner didn't want cups covered.
 - Rules/turn flow are the same as the 2D version, plus goal cards: only `WAIT` may call `next_turn()`.
@@ -93,6 +98,7 @@ Godot is not on PATH; it is the Steam build:
 - All of these play the square stage; add `--stage hex` for the hex one (also for `--calib` and `--mousebot`).
 - `Engine.time_scale` stretches the physics step too, so the tick rate is raised with it (`FAST`).
 - Human pacing: add `--realtime`.
+- `--gimmicks ring,fan` offers only those gimmicks, to test them.
 - Your side played through real mouse events (goal card, three-click throw, card click, rotate, placement, gift click):
   `godot --headless --path . -- --mousebot` (real time, ~2-3 min)
 - Screenshots: run with a window and `--shots <dir>`, e.g.
