@@ -172,7 +172,7 @@ const HEX_GOALS := {
 	"center": {"name": "ど真ん中", "desc": "真ん中のマスに 1 つ", "pts": 5},
 	"gold": {"name": "おたから", "desc": "数字が 3 のマスに 2 つ", "pts": 6},
 	"rim": {"name": "ふちどり", "desc": "外側のマスに 4 つ", "pts": 4},
-	"valley": {"name": "たにま", "desc": "ずれた列 (2・4 列目) に 3 つ", "pts": 8},
+	"back": {"name": "おく固め", "desc": "各列の奥の 2 マスに、計 3 つ", "pts": 8},
 	"wings": {"name": "りょうよく", "desc": "左端と右端の列に 1 つずつ", "pts": 4},
 	"core": {"name": "なかの輪", "desc": "真ん中を囲む 6 マスに 3 つ", "pts": 8},
 	"ends": {"name": "りょうはし", "desc": "長い列 (4 マス以上) の両端", "pts": 6},
@@ -235,6 +235,7 @@ const RULES_BOX := Rect2(170, 90, 940, 540)
 const AGAIN_BUTTON := Rect2(520, 470, 240, 50)
 const PANEL_COLOR := Color(0.07, 0.08, 0.12, 0.9)
 const GOLD := Color("ffe066")
+const ZONE_COLOR := Color("2f8f7d")  # on a goal card's map: where balls count; GOLD = an example
 const BANNER_MSEC := 1200        # the band that says whose turn it is
 const SAY_MSEC := 3200           # how long a speech bubble stays
 const GAIN_MSEC := 1600          # the "+5" under a score
@@ -564,7 +565,7 @@ func _build_goal_ways() -> void:
 	# the last row of a column is one shorter in the moved columns of the hex stage
 	_add_goal_zone("rim", 4, func(c: Vector2i): return c.x % (COLS - 1) == 0 or c.y == 0 or not _on_board(c + Vector2i(0, 1)))
 	if stage == "hex":
-		_add_goal_zone("valley", 3, func(c: Vector2i): return c.x % 2 == 1)
+		_add_goal_zone("back", 3, func(c: Vector2i): return c.y < 2)  # row 0 is the far edge
 		goal_ways["core"] = [{"cells": _hex_around(Vector2i(COLS / 2, ROWS / 2)), "n": 3}]
 		goal_ways["petals"] = []
 		for c in board_cells:
@@ -2217,6 +2218,7 @@ func _draw_panels() -> void:
 			_text(GIMMICK_DESC[choices[i]], r.position + Vector2(84, 56), 13, Color(1, 1, 1, 0.7), r.size.x - 92)
 	elif state == State.GOAL:
 		_text("目的の札を選ぶ", title, 18, Color.WHITE)
+		_draw_map_legend(title + Vector2(146, -1))
 		for i in goal_choices.size():
 			_draw_goal_card(goal_choices[i], _card_rect(i), Color.WHITE, _card_rect(i).has_point(mouse))
 
@@ -2395,6 +2397,7 @@ func _draw_rules() -> void:
 		["はずれ", "場外：台の縁から落ちた\nとどかず：マスまで届かなかった\nかぶり：もうボールがあるマスに入った\nノーバウンド：床で跳ねずにマスへ入った"
 			+ "\nはずれると、相手が光る %d マスから 1 つ選んでボールを置ける。" % GIFT_CHOICES],
 		["目的の札", "毎ラウンド %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % CHOICES
+			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
 			+ "\nラウンドの終わりに達成していれば札の点が入る。未達成で相手がその形を作っていたら、相手が半分を横取り。"
 			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
 		["ギミック", "毎ラウンド、お互い 1 つずつ置く。床でもマスの上でも OK。右クリックかホイールで回転。"],
@@ -2437,10 +2440,20 @@ func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool) -> void:
 	_text(goal_cards[goal].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
 
 
-## The board in small (far edge up), with the card's zone lit up or an example of its shape.
+## What the two colors on the small maps mean.
+func _draw_map_legend(at: Vector2) -> void:
+	for part in [[ZONE_COLOR, "置ける範囲"], [GOLD, "置く例"]]:
+		hud.draw_rect(Rect2(at + Vector2(0, -11), Vector2(11, 11)), part[0])
+		_text(part[1], at + Vector2(16, 0), 13, Color(1, 1, 1, 0.8))
+		at.x += 94.0
+
+
+## The board in small (far edge up): an example of the balls the card needs, and around it the
+## rest of its zone if it has one.
 func _draw_goal_map(goal: String, at: Vector2) -> void:
 	# of all the ways to do it, the one nearest to the middle of the board
 	var cells := []
+	var need := 0
 	var best := INF
 	for way in goal_ways[goal]:
 		if way.cells.is_empty():
@@ -2452,10 +2465,14 @@ func _draw_goal_map(goal: String, at: Vector2) -> void:
 		if d < best - 0.001:
 			best = d
 			cells = way.cells
-	if goal == "wings":  # one ball in each of two whole columns: light up both
+			need = way.n
+	var sample := []
+	for i in mini(need, cells.size()):  # spread over the zone, so it doesn't look like a fixed shape
+		sample.append(cells[int((i + 0.5) * cells.size() / need)])
+	if goal == "wings":  # one ball in each of two whole columns: the zone is both
 		cells = board_cells.filter(func(c: Vector2i): return c.x % (COLS - 1) == 0)
 	for c in board_cells:
-		var col := Color("ffe066") if c in cells else Color(1, 1, 1, 0.13)
+		var col := GOLD if c in sample else (ZONE_COLOR if c in cells else Color(1, 1, 1, 0.13))
 		var mid := at + Vector2(27, 27) + _map_pos(c) * 11.0
 		hud.draw_colored_polygon(Transform2D(0.0, mid) * _cell_corners(10.0), col)
 

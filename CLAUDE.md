@@ -57,7 +57,8 @@ There are two versions:
   `scores` is recomputed from the board after every shot. The CPU sees cards through
   `_board_value`, so it both aims and places gifts for them. To add a card: an entry in the stage's goals
   plus either an example in `SQUARE_SHAPES` / `HEX_SHAPES` (hex ones in axial coordinates; turned and mirrored copies count, unless in `GOAL_FIXED`)
-  or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that.
+  or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that. It shows the zone in green
+  (`ZONE_COLOR`) and an example with the needed number of balls in yellow; the owner found one color for both unclear.
   Card points follow how often the CPU finished each one when picking at random. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
 - Screen (all drawn by code in `_draw_hud`, 1280x720): the owner wants it to feel like a match against someone, with
