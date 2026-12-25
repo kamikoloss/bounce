@@ -66,6 +66,9 @@ There are two versions:
   plus either an example in `SQUARE_SHAPES` / `HEX_SHAPES` (hex ones in axial coordinates; turned and mirrored copies count, unless in `GOAL_FIXED`)
   or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that. It shows the zone in green
   (`ZONE_COLOR`) and an example with the needed number of balls in yellow; the owner found one color for both unclear.
+  The last line of a card says how many balls already count (`_goal_progress` on `board_grid`, the board as of the last scoring),
+  and `_draw_goal_balls` rings those balls in gold, also for the card pointed at while picking: the owner found it unclear that balls
+  from earlier rounds count. It also warns when the other side is about to steal. A card pays once, however often its shape is made (owner's decision).
   Card points follow how often the CPU finished each one when picking at random. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
 - Screen (all drawn by code in `_draw_hud`, 1280x720): the owner wants it to feel like a match against someone, with

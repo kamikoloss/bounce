@@ -255,11 +255,12 @@ const TILT_GAUGE := Rect2(776, 480, 164, 164)
 # The two scores face each other at the top middle; each side's things are below its own end.
 const COLUMN_W := 298.0          # the player's column at the left edge, the CPU's at the right
 const COLUMN_X := [16.0, 966.0]  # by team
+const GOAL_CARD_H := 104.0        # taller than the other cards: its last line is the progress
 const BOARD_RECT := Rect2(250, 10, 780, 92)     # the scoreboard
 const SCORE_X := [548.0, 732.0]                 # middle of each score
 const FACE_X := [296.0, 984.0]
 const RULES_BUTTON := Rect2(1134, 670, 130, 36)
-const RULES_BOX := Rect2(170, 90, 940, 540)
+const RULES_BOX := Rect2(170, 74, 940, 584)
 const AGAIN_BUTTON := Rect2(520, 470, 240, 50)
 const PANEL_COLOR := Color(0.07, 0.08, 0.12, 0.9)
 const GOLD := Color("ffe066")
@@ -323,6 +324,7 @@ var goals := ["", ""]            # each side's card this round ("" = none)
 var goal_choices: Array = []     # what the player can pick from right now
 var goal_ways := {}              # card -> every way to do it: {"cells": [Vector2i], "n": balls needed there}
 var lines := [[], []]
+var board_grid: Array = []       # who owns each cell (-1 = empty), as of the last scoring; the goal cards show their progress on it
 var gift_queue: Array[int] = []
 var gift_cells: Array[Vector2i] = []       # the cells on offer for the gift being placed
 var message := ""
@@ -443,6 +445,8 @@ func new_game() -> void:
 	goal_points = [0, 0]
 	goals = ["", ""]
 	lines = [[], []]
+	board_grid.resize(COLS * ROWS)
+	board_grid.fill(-1)
 	shots_left = [ROUNDS * SHOTS_PER_ROUND, ROUNDS * SHOTS_PER_ROUND]
 	gift_queue.clear()
 	gift_cells.clear()
@@ -659,7 +663,14 @@ func _shape_ways(shape: Array, fixed: bool) -> Array:
 
 ## How many more balls team t needs for this card (0 = done, GOAL_NEVER = blocked).
 func _goal_need(goal: String, grid: Array, t: int) -> int:
+	return _goal_progress(goal, grid, t).need
+
+
+## The way team t is closest to finishing: "need" more balls (as in _goal_need) of "n",
+## and the "cells" of the balls that already count for it.
+func _goal_progress(goal: String, grid: Array, t: int) -> Dictionary:
 	var best := GOAL_NEVER
+	var best_way := {}
 	for way in goal_ways[goal]:
 		var own := 0
 		var free := 0
@@ -669,9 +680,11 @@ func _goal_need(goal: String, grid: Array, t: int) -> int:
 				own += 1
 			elif k == -1:
 				free += 1
-		if own + free >= way.n:
-			best = mini(best, maxi(way.n - own, 0))
-	return best
+		if own + free >= way.n and maxi(way.n - own, 0) < best:
+			best = maxi(way.n - own, 0)
+			best_way = way
+	var cells: Array = best_way.get("cells", []).filter(func(c: Vector2i): return grid[c.y * COLS + c.x] == t)
+	return {"need": best, "n": goal_ways[goal][0].n, "cells": cells}
 
 
 ## Who gets the points of team t's card on this board: t, the opponent (a steal) or -1.
@@ -996,6 +1009,7 @@ func _update_scores() -> void:
 
 
 func _score_grid(grid: Array) -> void:
+	board_grid = grid
 	for t in 2:
 		var r := _score_lines(grid, t)
 		scores[t] = r.total + goal_points[t]
@@ -1495,7 +1509,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		State.GOAL:
 			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
 				for i in goal_choices.size():
-					if _card_rect(i).has_point(mouse):
+					if _goal_rect(i).has_point(mouse):
 						goals[PLAYER] = goal_choices[i]
 						_log("%s picks goal %s" % [TEAM_NAME[PLAYER], goals[PLAYER]])
 						_start_place()
@@ -2201,6 +2215,7 @@ func _proj_ring(c: Vector3, r: float, n := 24) -> PackedVector2Array:
 
 func _draw_hud() -> void:
 	_draw_lines()
+	_draw_goal_balls()
 	if not gift_cells.is_empty():
 		var pulse := 0.25 + 0.15 * sin(Time.get_ticks_msec() / 150.0)
 		for c in gift_cells:
@@ -2335,6 +2350,30 @@ func _draw_lines() -> void:
 				_text("BINGO x%d" % BoardSim.BINGO_MULT, (a + b) / 2.0 + Vector2(-44, -14), 20, Color.WHITE)
 
 
+## Rings around the balls that count for a goal card right now: the card each side holds, and
+## the one the player points at while picking.
+func _draw_goal_balls() -> void:
+	if state == State.OVER:
+		return
+	var cells := {}
+	for t in 2:
+		if goals[t] != "":
+			var won := _goal_winner(board_grid, t)
+			for c in _goal_progress(goals[t], board_grid, t if won == -1 else won).cells:
+				cells[c] = true
+	if state == State.GOAL:
+		for i in goal_choices.size():
+			if _goal_rect(i).has_point(mouse):
+				for c in _goal_progress(goal_choices[i], board_grid, PLAYER).cells:
+					cells[c] = true
+	var pulse := 0.5 + 0.5 * sin(Time.get_ticks_msec() / 250.0)
+	for c in cells:
+		var ring := _proj_ring(_cell_center3(c) + Vector3(0, 0.02, 0), CUP_R * (1.1 + 0.1 * pulse))
+		ring.append(ring[0])
+		hud.draw_polyline(ring, Color(0, 0, 0, 0.6), 7.0, true)  # so it also stands out on yellow cells
+		hud.draw_polyline(ring, Color(GOLD, 0.7 + 0.3 * pulse), 4.0, true)
+
+
 func _draw_pops() -> void:
 	var now := Time.get_ticks_msec()
 	for p in pops:
@@ -2405,9 +2444,9 @@ func _draw_panels() -> void:
 	for t in 2:
 		if goals[t] != "":
 			_text("%sの札" % TEAM_NAME[t], Vector2(COLUMN_X[t] + 2, 134), 15, TEAM_COLOR[t].lightened(0.35))
-			_draw_goal_card(goals[t], Rect2(COLUMN_X[t], 142, COLUMN_W, 78), TEAM_COLOR[t], false)
+			_draw_goal_card(goals[t], Rect2(COLUMN_X[t], 142, COLUMN_W, GOAL_CARD_H), TEAM_COLOR[t], false, t)
 
-	var title := Vector2(COLUMN_X[PLAYER] + 2, 246)
+	var title := Vector2(COLUMN_X[PLAYER] + 2, 270)
 	if state == State.STAGE:
 		_text("ステージを選ぶ", title, 18, Color.WHITE)
 		for i in STAGES.size():
@@ -2429,7 +2468,7 @@ func _draw_panels() -> void:
 		_text("目的の札を選ぶ", title, 18, Color.WHITE)
 		_draw_map_legend(title + Vector2(146, -1))
 		for i in goal_choices.size():
-			_draw_goal_card(goal_choices[i], _card_rect(i), Color.WHITE, _card_rect(i).has_point(mouse))
+			_draw_goal_card(goal_choices[i], _goal_rect(i), Color.WHITE, _goal_rect(i).has_point(mouse), PLAYER)
 
 	if message != "":
 		# grows upward from the bottom left corner
@@ -2607,7 +2646,8 @@ func _draw_rules() -> void:
 			+ "\nはずれると、相手が光る %d マスから 1 つ選んでボールを置ける。" % GIFT_CHOICES],
 		["目的の札", "毎ラウンド %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % CHOICES
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
-			+ "\nラウンドの終わりに達成していれば札の点が入る。未達成で相手がその形を作っていたら、相手が半分を横取り。"
+			+ "\n前のラウンドから盤にある自分のボールも数える。数えているボールは金色の輪で光る。"
+			+ "\nラウンドの終わりに達成していれば札の点が入る（いくつ作っても 1 回分）。未達成で相手がその形を作っていたら、相手が半分を横取り。"
 			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
 		["ギミック", "毎ラウンド、お互い 1 つずつ置く。マスの上には置けない。右クリックかホイールで回転。\n空中のものは棒で床に立つ。棒の根元の位置を決める。"],
 		["キー", "H：ルール　R：やり直し・ステージ選び\nスペース：投げるときのクリックの代わり\nF1：バウンドの目安（デバッグ）"],
@@ -2641,12 +2681,31 @@ func _fill(r: Rect2, col: Color, radius: float, line := Color.TRANSPARENT) -> vo
 	hud.draw_style_box(sb, r)
 
 
-func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool) -> void:
+## Team t's card, with how far t's balls on the board already get it.
+func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool, t: int) -> void:
 	_panel(r, Color(col, 0.5), hover)
 	_draw_goal_map(goal, r.position + Vector2(12, 12))
 	_text(goal_cards[goal].name, r.position + Vector2(80, 32), 20, Color.WHITE)
 	_text("+%d" % _goal_value(goal), r.position + Vector2(r.size.x - 62, 34), 24, Color("ffe066"))
 	_text(goal_cards[goal].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
+	var done := _goal_progress(goal, board_grid, t)
+	var at := r.position + Vector2(14, 91)
+	if done.need > 0 and _goal_need(goal, board_grid, 1 - t) == 0:
+		_text("%sが達成中！ このままだと横取り +%d" % [TEAM_NAME[1 - t], int(_goal_value(goal) * GOAL_STEAL)], at, 14, Color("ff9d8a"), -1, bold)
+		return
+	if done.need == GOAL_NEVER:
+		_text("もう作れる場所がない", at, 15, Color(1, 1, 1, 0.6))
+		return
+	var have: int = done.n - done.need
+	for i in done.n:  # one dot per ball, filled for the ones on the board
+		var dot := at + Vector2(7 + i * 19, -5)
+		hud.draw_circle(dot, 7.0, TEAM_COLOR[t] if i < have else Color(1, 1, 1, 0.12))
+		hud.draw_arc(dot, 7.0, 0, TAU, 20, GOLD if i < have else Color(1, 1, 1, 0.45), 2.0, true)
+	if done.need == 0:  # a card pays once, however often its shape is made
+		_text("%d/%d 達成！ 点は 1 回分だけ" % [done.n, done.n], at + Vector2(86, 0), 14, GOLD, -1, bold)
+		return
+	_text("%d / %d 個" % [have, done.n], at + Vector2(88, 0), 15, Color.WHITE, -1, bold)
+	_text("あと %d つ" % done.need, at + Vector2(170, 0), 15, GOLD if done.need == 1 else Color(1, 1, 1, 0.75), -1, bold)
 
 
 ## What the two colors on the small maps mean.
@@ -2761,7 +2820,11 @@ func _draw_pole_icon(c: Vector2) -> void:
 
 
 func _card_rect(i: int) -> Rect2:
-	return Rect2(COLUMN_X[PLAYER], 254 + i * 88, COLUMN_W, 78)
+	return Rect2(COLUMN_X[PLAYER], 278 + i * 88, COLUMN_W, 78)
+
+
+func _goal_rect(i: int) -> Rect2:
+	return Rect2(COLUMN_X[PLAYER], 278 + i * (GOAL_CARD_H + 8), COLUMN_W, GOAL_CARD_H)
 
 
 func _text(s: String, p: Vector2, size: int, col: Color, width := -1.0, f: Font = null) -> void:
@@ -2812,8 +2875,10 @@ func _run_mousebot() -> void:
 				await _snap("stage_pick")
 				_bot_click(_card_rect(STAGES.keys().find(bot_stage)).get_center(), MOUSE_BUTTON_LEFT)
 			State.GOAL:
+				_bot_move(_goal_rect(goal_choices.size() - 1).get_center())
+				await _wait(0.3)
 				await _snap("goal_pick")  # before the click closes the cards
-				_bot_click(_card_rect(goal_choices.size() - 1).get_center(), MOUSE_BUTTON_LEFT)
+				_bot_click(_goal_rect(goal_choices.size() - 1).get_center(), MOUSE_BUTTON_LEFT)
 			State.PLACE:
 				_bot_click(_card_rect(CHOICES - 1).get_center(), MOUSE_BUTTON_LEFT)
 				_bot_click(_proj(Vector3(1.0, 0, -5.0)), MOUSE_BUTTON_RIGHT)  # rotate once
