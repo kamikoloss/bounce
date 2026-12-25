@@ -72,7 +72,8 @@ There are two versions:
   Card points follow how often the CPU finished each one when picking at random. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
 - Screen (all drawn by code in `_draw_hud`, 1280x720): the owner wants it to feel like a match against someone, with
-  both scores close together. Scoreboard at the top middle (`_draw_scoreboard`: faces, balls left, lead bar), the player's
+  both scores close together. Scoreboard at the top middle (`_draw_scoreboard`: faces, lead bar), below it the rounds as one strip
+  (`_draw_rounds`: each round's card, then its balls in throwing order; the owner couldn't link rounds, balls left and new cards when they were shown apart), the player's
   card and choices in the left column, the CPU's card at the right, `message` at the bottom left. The CPU talks in a
   bubble: `_cpu_say(key)` picks a random line from `CPU_LINES`, and `_mood` sets both faces from it.
   `_show_banner` announces rounds and turns without holding up the game.

@@ -257,6 +257,7 @@ const COLUMN_W := 298.0          # the player's column at the left edge, the CPU
 const COLUMN_X := [16.0, 966.0]  # by team
 const GOAL_CARD_H := 104.0        # taller than the other cards: its last line is the progress
 const BOARD_RECT := Rect2(250, 10, 780, 92)     # the scoreboard
+const ROUNDS_RECT := Rect2(326, 120, 628, 34)   # the rounds, just below it
 const SCORE_X := [548.0, 732.0]                 # middle of each score
 const FACE_X := [296.0, 984.0]
 const RULES_BUTTON := Rect2(1134, 670, 130, 36)
@@ -486,12 +487,15 @@ func _set_stage(s: String) -> void:
 	_build_goal_ways()
 
 
+## Who throws ball k of a round. Sides take turns going first.
+func _thrower(r: int, k: int) -> int:
+	return (r + k) % 2
+
+
 func start_round() -> void:
-	var first := round_i % 2  # sides take turns going first
 	turn_order.clear()
-	for k in SHOTS_PER_ROUND:
-		turn_order.append(first)
-		turn_order.append(1 - first)
+	for k in SHOTS_PER_ROUND * 2:
+		turn_order.append(_thrower(round_i, k))
 	turn_i = -1
 	choices = GIMMICK_TYPES.duplicate()
 	choices.shuffle()
@@ -503,7 +507,7 @@ func start_round() -> void:
 	_set_ghost("")
 	goals = ["", ""]
 	var last := round_i == ROUNDS - 1
-	_show_banner("最終ラウンド　札の点 %d 倍！" % GOAL_LAST_MULT if last else "ラウンド %d" % (round_i + 1), GOLD)
+	_show_banner("最終ラウンド　札の点 %d 倍！" % GOAL_LAST_MULT if last else "ラウンド %d　新しい札を引こう" % (round_i + 1), GOLD)
 	if last:
 		_cpu_say("last")
 	# whoever is behind picks a goal card first
@@ -2234,7 +2238,7 @@ func _draw_hud() -> void:
 	_draw_panels()
 	_draw_cpu_cursor()
 	if show_debug:
-		_text("DEBUG: バウンド目安 ON（F1 で切り替え）", Vector2(440, 122), 15, GOLD)
+		_text("DEBUG: バウンド目安 ON（F1 で切り替え）", Vector2(440, 200), 15, GOLD)
 	if state == State.OVER:
 		_draw_result()
 	_draw_button(RULES_BUTTON, "ルール (H)")
@@ -2438,6 +2442,7 @@ func _age(time: int, msec: int) -> float:
 
 func _draw_panels() -> void:
 	_draw_scoreboard()
+	_draw_rounds()
 	_draw_cpu_bubble()
 	if state == State.OVER:
 		return
@@ -2479,7 +2484,7 @@ func _draw_panels() -> void:
 		hud.draw_multiline_string(font, box.position + Vector2(14, 11 + font.get_ascent(16)), message, HORIZONTAL_ALIGNMENT_LEFT, w, 16, -1, Color.WHITE)
 
 
-## Both sides face to face: face, name and balls left at the ends, the scores in the middle,
+## Both sides face to face: face and name at the ends, the scores in the middle,
 ## and a bar below that leans toward the leader.
 func _draw_scoreboard() -> void:
 	var mid := BOARD_RECT.get_center().x
@@ -2490,16 +2495,10 @@ func _draw_scoreboard() -> void:
 		var half := Rect2(BOARD_RECT.position.x if t == PLAYER else mid + 46, BOARD_RECT.position.y, BOARD_RECT.size.x / 2.0 - 46, BOARD_RECT.size.y)
 		_panel(half, Color(TEAM_COLOR[t], 1.0 if on else 0.35), false, Color(TEAM_COLOR[t], 0.35 if on else 0.13))
 		_draw_face(t, Vector2(FACE_X[t], 54), 28.0)
-		# name and balls left, starting next to the face
+		# the name, next to the face
 		var x: float = FACE_X[t] - side * 42.0
 		var name_w := bold.get_string_size(TEAM_NAME[t], HORIZONTAL_ALIGNMENT_LEFT, -1, 24).x
-		_text(TEAM_NAME[t], Vector2(x if t == PLAYER else x - name_w, 46), 24, Color.WHITE, -1, bold)
-		for i in ROUNDS * SHOTS_PER_ROUND:
-			var at := Vector2(x - side * (8.0 + i * 19.0), 70)
-			if i < shots_left[t]:
-				hud.draw_circle(at, 7.0, TEAM_COLOR[t])
-			else:
-				hud.draw_arc(at, 6.0, 0, TAU, 16, Color(1, 1, 1, 0.3), 1.5)
+		_text(TEAM_NAME[t], Vector2(x if t == PLAYER else x - name_w, 63), 24, Color.WHITE, -1, bold)
 		# the score jumps a little when it changes
 		var size := 54
 		if not gains[t].is_empty():
@@ -2507,18 +2506,45 @@ func _draw_scoreboard() -> void:
 			size += int(16.0 * maxf(1.0 - age * 4.0, 0.0))
 			if age < 1.0:
 				var pts: int = gains[t].pts
-				_text_mid("%+d" % pts, Vector2(SCORE_X[t], 140 - age * 8.0), 30, Color(GOLD if pts > 0 else Color("ff9a9a"), minf(3.0 - age * 3.0, 1.0)), bold)
+				_text_mid("%+d" % pts, Vector2(SCORE_X[t], 182 - age * 8.0), 30, Color(GOLD if pts > 0 else Color("ff9a9a"), minf(3.0 - age * 3.0, 1.0)), bold)
 		_text_mid(str(roundi(shown_scores[t])), Vector2(SCORE_X[t], 73), size, Color.WHITE, bold)
-	var last := round_i >= ROUNDS - 1
-	_text_mid("最終" if last else "ラウンド", Vector2(mid, 34), 14, GOLD if last else Color(1, 1, 1, 0.7))
-	_text_mid("%d / %d" % [mini(round_i + 1, ROUNDS), ROUNDS], Vector2(mid, 54), 18, GOLD if last else Color.WHITE, bold)
-	_text_mid("VS", Vector2(mid, 84), 22, Color(1, 1, 1, 0.55), bold)
+	_text_mid("VS", Vector2(mid, 65), 28, Color(1, 1, 1, 0.55), bold)
 	# the lead: even at 0 - 0, all the way at a lead of 30
 	var bar := Rect2(BOARD_RECT.position.x + 8, BOARD_RECT.end.y + 4, BOARD_RECT.size.x - 16, 6)
 	var cut := bar.size.x * (0.5 + clampf((shown_scores[PLAYER] - shown_scores[CPU]) / 30.0, -1.0, 1.0) * 0.45)
 	hud.draw_rect(Rect2(bar.position, Vector2(cut, bar.size.y)), TEAM_COLOR[PLAYER])
 	hud.draw_rect(Rect2(bar.position + Vector2(cut, 0), Vector2(bar.size.x - cut, bar.size.y)), TEAM_COLOR[CPU])
 	hud.draw_rect(Rect2(bar.position + Vector2(cut - 2, -3), Vector2(4, bar.size.y + 6)), Color.WHITE)
+
+
+## The whole game as one strip: a box per round with its goal card first, then its balls in
+## throwing order. So it shows that a new card comes when the round's balls are gone.
+func _draw_rounds() -> void:
+	var gap := 14.0
+	var w := (ROUNDS_RECT.size.x - gap * (ROUNDS - 1)) / ROUNDS
+	var pulse := 0.5 + 0.5 * sin(Time.get_ticks_msec() / 200.0)
+	for r in ROUNDS:
+		var box := Rect2(ROUNDS_RECT.position + Vector2(r * (w + gap), 0), Vector2(w, ROUNDS_RECT.size.y))
+		var now := r == round_i and state != State.STAGE
+		var a := 1.0 if now else (0.35 if r < round_i else 0.7)
+		_panel(box, Color(1, 1, 1, 0.25), now)
+		if r > 0:
+			var tip := box.position + Vector2(-3, box.size.y / 2.0)
+			hud.draw_colored_polygon(PackedVector2Array([tip, tip + Vector2(-8, -6), tip + Vector2(-8, 6)]), Color(1, 1, 1, 0.6))
+		_text("ラウンド %d" % (r + 1), box.position + Vector2(10, 22), 14, Color(GOLD if now else Color.WHITE, a), -1, bold if now else font)
+		var card := Rect2(box.position + Vector2(91, 5), Vector2(18, 24))
+		var picking := now and state == State.GOAL
+		_fill(card.grow(2.0 * pulse) if picking else card, Color(GOLD, a), 3)
+		_text_mid("札", card.get_center() + Vector2(0, 5), 13, Color(PANEL_COLOR, 1.0))
+		for k in SHOTS_PER_ROUND * 2:
+			var i := r * SHOTS_PER_ROUND * 2 + k
+			var at := box.position + Vector2(122 + k * 20, box.size.y / 2.0)
+			if i < shots_taken:
+				hud.draw_arc(at, 6.0, 0, TAU, 16, Color(1, 1, 1, 0.3), 1.5, true)
+				continue
+			hud.draw_circle(at, 7.0, Color(TEAM_COLOR[_thrower(r, k)], a), true, -1.0, true)
+			if i == shots_taken and (state == State.AIM or state == State.CPU_THINK):
+				hud.draw_arc(at, 8.0 + 2.0 * pulse, 0, TAU, 24, Color.WHITE, 2.0, true)
 
 
 ## Whose move it is right now, -1 for nobody.
@@ -2644,7 +2670,7 @@ func _draw_rules() -> void:
 			+ "\n%sがぜんぶ揃うと BINGO！ 得点 %d 倍。" % ["%d マス以上の列" % HEX_BINGO_MIN if hex else "1 列", BoardSim.BINGO_MULT]],
 		["はずれ", "場外：台の縁から落ちた\nとどかず：マスまで届かなかった\nかぶり：もうボールがあるマスに入った\nノーバウンド：床で跳ねずにマスへ入った"
 			+ "\nはずれると、相手が光る %d マスから 1 つ選んでボールを置ける。" % GIFT_CHOICES],
-		["目的の札", "毎ラウンド %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % CHOICES
+		["目的の札", "お互い %d 球投げると次のラウンドになり、新しい札を %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % [SHOTS_PER_ROUND, CHOICES]
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
 			+ "\n前のラウンドから盤にある自分のボールも数える。数えているボールは金色の輪で光る。"
 			+ "\nラウンドの終わりに達成していれば札の点が入る（いくつ作っても 1 回分）。未達成で相手がその形を作っていたら、相手が半分を横取り。"
