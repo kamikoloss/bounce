@@ -148,6 +148,7 @@ const GIMMICK_DESC := {
 const PLACE_MIN := Vector2(-TABLE_HALF_W + 0.35, GRID_Z0 + 0.35)  # gimmicks go anywhere on the floor
 const PLACE_MAX := Vector2(TABLE_HALF_W - 0.35, -2.8)              # off the cells, but clear of the first bounce
 const GIMMICK_SPACING := 1.0
+const BLOCKED_COLOR := Color("ff2020")   # the preview where it can't be placed
 const CHOICES := 3
 
 # --- rules -------------------------------------------------------------------
@@ -549,7 +550,7 @@ func _start_place() -> void:
 		_cpu_say("goal")
 	state = State.PLACE
 	_set_ghost(choices[selected])
-	message = "ラウンド %d：ギミックを 1 つ選んで、マスにかからない床に置こう。\n右クリック / ホイールで回転。" % (round_i + 1)
+	message = "ラウンド %d：ギミックを 1 つ選んで、マスにかからない床に置こう。\n右クリック / ホイールで回転。赤い見本の所には置けない。" % (round_i + 1)
 
 
 func next_turn() -> void:
@@ -2243,6 +2244,20 @@ func _set_ghost(type: String, team := PLAYER) -> void:
 		add_child(ghost)
 
 
+## Turns the whole preview red where it can't be placed, and back to its own colors where it can.
+func _tint_ghost(blocked: bool) -> void:
+	if ghost.get_meta("blocked", false) == blocked:
+		return
+	ghost.set_meta("blocked", blocked)
+	for part in ghost.find_children("*", "MeshInstance3D", true, false):
+		var m: StandardMaterial3D = (part as MeshInstance3D).material_override
+		if not m.has_meta("color"):
+			m.set_meta("color", m.albedo_color)
+		var own: Color = m.get_meta("color")
+		m.albedo_color = Color(BLOCKED_COLOR, own.a) if blocked else own
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED if blocked else BaseMaterial3D.SHADING_MODE_PER_PIXEL
+
+
 # --- per-frame visuals ---------------------------------------------------------
 
 func _process(delta: float) -> void:
@@ -2272,7 +2287,7 @@ func _process(delta: float) -> void:
 		ghost.visible = on
 		ghost.position = Vector3(mouse_w.x, 0.0, mouse_w.y)
 		ghost.rotation.y = ghost_rot
-		ghost.scale = Vector3.ONE if _can_place(ghost_type, mouse_w, ghost_rot) else Vector3.ONE * 0.6
+		_tint_ghost(not _can_place(ghost_type, mouse_w, ghost_rot))
 	if state == State.PLACE:
 		mouse = get_viewport().get_mouse_position()
 		mouse_w = _floor_point(mouse)
