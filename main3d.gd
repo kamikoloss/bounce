@@ -2452,14 +2452,14 @@ func _draw_lines() -> void:
 				_text("BINGO x%d" % BoardSim.BINGO_MULT, (a + b) / 2.0 + Vector2(-44, -14), 20, Color.WHITE)
 
 
-## Rings around the balls that count for a goal card right now: the card each side holds, and
-## the one the player points at while picking.
+## Thin rings around the balls that count for the goal card under the mouse (held by either
+## side, or on offer). Only then, so nothing covers the balls during play.
 func _draw_goal_balls() -> void:
 	if state == State.OVER:
 		return
 	var cells := {}
 	for t in 2:
-		if goals[t] != "":
+		if goals[t] != "" and _held_goal_rect(t).has_point(mouse):
 			var won := _goal_winner(board_grid, t)
 			for c in _goal_progress(goals[t], board_grid, t if won == -1 else won).cells:
 				cells[c] = true
@@ -2468,12 +2468,11 @@ func _draw_goal_balls() -> void:
 			if _goal_rect(i).has_point(mouse):
 				for c in _goal_progress(goal_choices[i], board_grid, PLAYER).cells:
 					cells[c] = true
-	var pulse := 0.5 + 0.5 * sin(Time.get_ticks_msec() / 250.0)
 	for c in cells:
-		var ring := _proj_ring(_cell_center3(c) + Vector3(0, 0.02, 0), CUP_R * (1.1 + 0.1 * pulse))
+		var ring := _proj_ring(_cell_center3(c) + Vector3(0, 0.02, 0), CUP_R * 1.1)
 		ring.append(ring[0])
-		hud.draw_polyline(ring, Color(0, 0, 0, 0.6), 7.0, true)  # so it also stands out on yellow cells
-		hud.draw_polyline(ring, Color(GOLD, 0.7 + 0.3 * pulse), 4.0, true)
+		hud.draw_polyline(ring, Color(0, 0, 0, 0.4), 4.0, true)  # so it also stands out on yellow cells
+		hud.draw_polyline(ring, GOLD, 2.0, true)
 
 
 func _draw_pops() -> void:
@@ -2547,7 +2546,7 @@ func _draw_panels() -> void:
 	for t in 2:
 		if goals[t] != "":
 			_text("%sの札" % TEAM_NAME[t], Vector2(COLUMN_X[t] + 2, 134), 15, TEAM_COLOR[t].lightened(0.35))
-			_draw_goal_card(goals[t], Rect2(COLUMN_X[t], 142, COLUMN_W, GOAL_CARD_H), TEAM_COLOR[t], false, t)
+			_draw_goal_card(goals[t], _held_goal_rect(t), TEAM_COLOR[t], _held_goal_rect(t).has_point(mouse), t)
 
 	var title := Vector2(COLUMN_X[PLAYER] + 2, 270)
 	if state == State.STAGE:
@@ -2771,7 +2770,7 @@ func _draw_rules() -> void:
 			+ "\nはずれると、相手が光る %d マスから 1 つ選んでボールを置ける。" % GIFT_CHOICES],
 		["目的の札", "お互い %d 球投げると次のラウンドになり、新しい札を %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % [SHOTS_PER_ROUND, CHOICES]
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
-			+ "\n前のラウンドから盤にある自分のボールも数える。数えているボールは金色の輪で光る。"
+			+ "\n前のラウンドから盤にある自分のボールも数える。札にマウスを重ねると、数えているボールに輪が出る。"
 			+ "\nラウンドの終わりに達成していれば札の点が入る（いくつ作っても 1 回分）。未達成で相手がその形を作っていたら、相手が半分を横取り。"
 			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
 		["ギミック", "毎ラウンド、お互い 1 つずつ置く。マスの上には置けない。右クリックかホイールで回転。\n空中のものは棒で床に立つ。棒の根元の位置を決める。"],
@@ -2946,6 +2945,11 @@ func _draw_pole_icon(c: Vector2) -> void:
 
 func _card_rect(i: int) -> Rect2:
 	return Rect2(COLUMN_X[PLAYER], 278 + i * 88, COLUMN_W, 78)
+
+
+## Where the card a side holds this round is shown.
+func _held_goal_rect(t: int) -> Rect2:
+	return Rect2(COLUMN_X[t], 142, COLUMN_W, GOAL_CARD_H)
 
 
 func _goal_rect(i: int) -> Rect2:
