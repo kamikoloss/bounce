@@ -47,6 +47,7 @@ There are two versions:
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
   pop) is applied in `_on_ball_hit`. Spinner = AnimatableBody3D turned only while rolling.
   Gimmicks can't go near the hand (`PLACE_MAX`), or a spinner there bats every shot away.
+  No part of one may reach over a cell (`_footprint` in `_can_place`); the owner didn't want cups covered.
 - Rules/turn flow are the same as the 2D version, plus goal cards: only `WAIT` may call `next_turn()`.
   Ownership comes from where balls rest (`_occupancy`); balls stay physical between shots.
 - Miss bonus: the opponent places a ball in one of `GIFT_CHOICES` (3) random empty cells
