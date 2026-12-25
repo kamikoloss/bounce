@@ -55,11 +55,11 @@ const HAND := Vector3(0.0, 2.4, 1.0)   # up high, so the drop can be seen
 const AIM_LINE_FADE := 1.0       # the direction line starts to fade this far from the hand
 const AIM_LINE_END := 4.5        # and is gone here, before the grid
 
-# cups: each cell is a shallow dish (DISH_R, DISH_D) with a cup (CUP_R, CUP_D) in its middle
+# cups: each cell is a funnel with a cup (CUP_R, CUP_D) in its middle. The funnel slopes all the way
+# to the corners of the cell, so there is nothing flat between the cups for a ball to stop on.
 const CUP_R := 0.25
-const CUP_D := 0.22
-const DISH_R := 0.47
-const DISH_D := 0.07
+const CUP_D := 0.3
+const FUNNEL_SLOPE := 0.3
 const CUP_SEGMENTS := {"square": 32, "hex": 36}  # a segment must end at every corner of the cell
 
 # --- physics -----------------------------------------------------------------
@@ -87,6 +87,13 @@ const REST_SPEED := 0.06
 const REST_SPIN := 0.8
 const REST_TIME := 0.3           # everything slower than REST_* for this long = the shot is over
 const MAX_ROLL_TIME := 8.0       # a shot is cut off after this, to keep the tempo
+# the pull of the cups: a ball that comes by low over the grid always ends up in a free one (see _pull_to_cup)
+const PULL_H := 0.3              # a ball whose center gets below this over the grid is caught; higher ones fly on freely
+const PULL := 10.0               # m/s^2
+const PULL_CATCH := 2.0          # a faster ball rolls on, or every shot would end in the first row; not at the edges, though
+const PULL_SPEED := 1.6          # it brings the ball to this speed toward the cup, slow enough to drop in
+const PULL_HOP_AFTER := 0.35     # a ball held up this long (by a ball in the way) hops over to the free cup
+const PULL_HOP_VY := 3.4         # for a cup 1 m away
 
 # --- gimmicks ----------------------------------------------------------------
 const BUMPER_R := 0.28
@@ -303,7 +310,7 @@ const MISS_GIFT_VALUE := 5.0
 ## the throw]. The CPU interpolates this to pick a power for a target distance.
 const CALIB_THROWS := 12
 const CALIB := [
-	[0.05, 7.4], [0.25, 8.1], [0.35, 8.6], [0.5, 9.5], [0.65, 10.3], [0.75, 10.8], [0.85, 11.4],
+	[0.2, 7.5], [0.4, 8.3], [0.5, 9.1], [0.65, 9.5], [0.75, 10.0], [0.8, 10.7], [0.87, 11.3],
 ]
 
 var stage := "square"
@@ -768,7 +775,8 @@ func _spawn_ball(p: Vector3, v: Vector3, t: int, bounced: bool) -> Dictionary:
 	add_child(body)
 	body.global_position = p
 	body.linear_velocity = v
-	var b := {"body": body, "team": t, "bounced": bounced, "out": false, "cup": Vector2i(-1, -1), "out_at": Vector3.ZERO, "last": p}
+	var b := {"body": body, "team": t, "bounced": bounced, "out": false, "cup": Vector2i(-1, -1), "out_at": Vector3.ZERO,
+		"pulled": false, "stuck": 0.0, "hop": 0.0, "hops": 0, "rising": false, "last": p}
 	body.body_entered.connect(_on_ball_hit.bind(b))
 	balls.append(b)
 	return b
@@ -862,8 +870,11 @@ func _physics_process(delta: float) -> void:
 		return
 	roll_time += delta
 	_apply_fields(delta)
-	if _track_balls(delta) or roll_time > MAX_ROLL_TIME:
-		if roll_time > MAX_ROLL_TIME:
+	var done := _track_balls(delta)
+	# a ball on its way to a cup gets some more time to arrive
+	var limit := MAX_ROLL_TIME * (1.5 if balls.any(func(b): return b.pulled and not b.out) else 1.0)
+	if done or roll_time > limit:
+		if not done:
 			for b in balls:
 				var body: RigidBody3D = b.body
 				if not b.out and body.linear_velocity.length() > REST_SPEED:
@@ -874,20 +885,22 @@ func _physics_process(delta: float) -> void:
 ## Follows every ball: falling off, dropping into cups. Returns true once all are at rest.
 func _track_balls(delta: float) -> bool:
 	var moving := false
+	var held := {}  # cups with a ball in them; the oldest ball keeps its cup
+	for b in balls:
+		if not b.out:
+			var c := _cup_of(b.body.global_position)
+			b.seated = c.x >= 0 and not held.has(c)
+			if b.seated:
+				held[c] = true
 	for b in balls:
 		var body: RigidBody3D = b.body
 		if b.out:
 			continue
 		var p := body.global_position
-		# Rolling resistance: Jolt has none, so a sphere would roll forever. Slow the roll
-		# (and the spin with it, or friction would speed the ball back up).
-		if body.get_contact_count() > 0 and absf(body.linear_velocity.y) < 0.5:
-			var v := body.linear_velocity
-			var sp := Vector2(v.x, v.z).length()
-			if sp > 0.0:
-				var k := maxf(sp - ROLL_DECEL * delta, 0.0) / sp
-				body.linear_velocity = Vector3(v.x * k, v.y, v.z * k)
-				body.angular_velocity *= k
+		if _pull_to_cup(b, held, delta):
+			moving = true
+		else:
+			_roll_slower(body, delta)
 		if p.y < OUT_Y:
 			b.out = true
 			body.freeze = true
@@ -909,6 +922,90 @@ func _track_balls(delta: float) -> bool:
 		return false
 	rest_time += delta
 	return rest_time >= REST_TIME
+
+
+## Rolling resistance: Jolt has none, so a sphere would roll forever. Slow the roll
+## (and the spin with it, or friction would speed the ball back up).
+func _roll_slower(body: RigidBody3D, delta: float) -> void:
+	if body.get_contact_count() == 0 or absf(body.linear_velocity.y) >= 0.5:
+		return
+	var v := body.linear_velocity
+	var sp := Vector2(v.x, v.z).length()
+	if sp > 0.0:
+		var k := maxf(sp - ROLL_DECEL * delta, 0.0) / sp
+		body.linear_velocity = Vector3(v.x * k, v.y, v.z * k)
+		body.angular_velocity *= k
+
+
+## Over the cells (or the bits between them and the straight edges), not just the table.
+func _on_grid(p: Vector3) -> bool:
+	return absf(p.x) < _grid_half_w() and p.z > GRID_Z0 and p.z < GRID_Z1
+
+
+## Steers a ball that came by low over the grid into the nearest free cup, also when it has just
+## rolled off the side of the grid. Returns true while the ball still has to get there.
+func _pull_to_cup(b: Dictionary, held: Dictionary, delta: float) -> bool:
+	var body: RigidBody3D = b.body
+	var p := body.global_position
+	if b.seated or p.y < -CUP_D:
+		b.pulled = false
+		b.stuck = 0.0
+		b.hop = 0.0
+		b.hops = 0
+		b.rising = false
+		return false
+	if p.y < PULL_H and _on_grid(p):
+		b.pulled = true
+	if not b.pulled:
+		return false
+	var to := Vector2.INF
+	for c in board_cells:
+		if not held.has(c):
+			var cc := _cell_center3(c)
+			var d := Vector2(cc.x - p.x, cc.z - p.z)
+			if d.length_squared() < to.length_squared():
+				to = d
+	if to == Vector2.INF:
+		return false  # every cup is taken
+	b.hop -= delta
+	if b.hop > 0.0:
+		return true
+	var v := body.linear_velocity
+	var flat := Vector2(v.x, v.z)
+	if b.rising:  # out of the shared cup: now across to the free one
+		b.rising = false
+		b.hop = maxf(2.0 * v.y / GRAVITY, 0.12)
+		flat = to / b.hop
+		body.linear_velocity = Vector3(flat.x, v.y, flat.y)
+		return true
+	var next := p + Vector3(flat.x, 0.0, flat.y).normalized() * CELL
+	if flat.length() > PULL_CATCH and _on_grid(next):
+		_roll_slower(body, delta)
+		return true
+	b.stuck += delta
+	if b.stuck > PULL_HOP_AFTER and flat.length() < PULL_SPEED * 0.5 and body.get_contact_count() > 0:
+		# higher with every try, in case something is still in the way
+		var up := PULL_HOP_VY * sqrt(maxf(to.length(), 0.5)) * (1.0 + 0.3 * mini(b.hops, 4))
+		b.hops += 1
+		var air := 2.0 * up / GRAVITY
+		body.angular_velocity = Vector3.ZERO
+		b.stuck = 0.0
+		b.rising = p.y < _funnel_h(CUP_R) + BALL_R  # down in a cup: straight up first, past its wall
+		if b.rising:
+			body.linear_velocity = Vector3(0.0, up, 0.0)
+			b.hop = 1.2 * (_funnel_h(CUP_R) + BALL_R - p.y) / up
+			return true
+		flat = to / air
+		body.linear_velocity = Vector3(flat.x, up, flat.y)
+		b.hop = air
+		return true
+	flat = flat.move_toward(to.normalized() * PULL_SPEED, PULL * delta)
+	if p.z < GRID_Z0 + BALL_R:
+		flat.y = maxf(flat.y, 0.0)  # there is nothing behind the far edge to roll back from
+	body.linear_velocity = Vector3(flat.x, v.y, flat.y)
+	if body.get_contact_count() > 0:
+		body.angular_velocity = Vector3(flat.y, 0.0, -flat.x) / BALL_R  # rolling, or friction works against the pull
+	return true
 
 
 func _resolve() -> void:
@@ -1019,7 +1116,8 @@ func _score_grid(grid: Array) -> void:
 ## Which team owns each cell (-1 = empty) and which balls missed, with why:
 ##   MISS_OUT       fell off the table
 ##   MISS_SHORT     stopped on the table but not on the grid
-##   MISS_OVERLAP   stopped in a cell an older ball already holds (first come keeps it)
+##   MISS_OVERLAP   stopped in a cell an older ball already holds (first come keeps it); only when
+##                  every cup is taken, because _pull_to_cup finds a free one otherwise
 ##   MISS_NOBOUNCE  reached the grid without touching the floor first
 func _occupancy() -> Dictionary:
 	var grid := []
@@ -1072,7 +1170,7 @@ func _score_lines(grid: Array, t: int) -> Dictionary:
 ## The cup a ball is sitting down in, if any.
 func _cup_of(p: Vector3) -> Vector2i:
 	var c := _cell_of(p)
-	if c.x < 0 or p.y > BALL_R - 0.08:
+	if c.x < 0 or p.y > _funnel_h(CUP_R) + BALL_R - 0.06:
 		return Vector2i(-1, -1)
 	var cc := _cell_center3(c)
 	if Vector2(p.x - cc.x, p.z - cc.z).length() > CUP_R:
@@ -1823,7 +1921,7 @@ func _paint_grid() -> void:
 		_add_cell(st, _cell_center3(c), col)
 		var l := cell_labels[k]
 		l.text = str(v)
-		l.position = _cell_center3(c) + (Vector3(-0.24, 0.003, -0.37) if stage == "hex" else Vector3(-0.33, 0.003, -0.33))
+		l.position = _cell_center3(c) + (Vector3(-0.24, 0.003, -0.37) if stage == "hex" else Vector3(-0.33, -0.035, -0.33))
 		l.visible = true
 	if stage == "hex":
 		_add_hex_filler(st)
@@ -1856,18 +1954,20 @@ func _add_hex_filler(st: SurfaceTool) -> void:
 					_tri(st, p, [Vector3.UP, Vector3.UP, Vector3.UP], [SIDE_COLOR, SIDE_COLOR, SIDE_COLOR])
 
 
-func _dish_h(r: float) -> float:
-	if r >= DISH_R:
-		return 0.0
-	var k := r / DISH_R
-	return -DISH_D * (1.0 - k * k)
+## Height of the funnel at a distance from the cup's center: 0 at the corners of the cell.
+func _funnel_h(r: float) -> float:
+	return -FUNNEL_SLOPE * (_cell_corner_r() - r)
 
 
-## One cell, built in rings around its center: cup floor, cup wall, dish, then out to
+func _cell_corner_r() -> float:
+	return HEX_SIDE * CELL if stage == "hex" else sqrt(0.5) * CELL
+
+
+## One cell, built in rings around its center: cup floor, cup wall, then the funnel out to
 ## the edge of the cell (a square or a hexagon).
 func _add_cell(st: SurfaceTool, c: Vector3, col: Color) -> void:
 	var cup_col := col.darkened(0.55)
-	var top := _dish_h(CUP_R)
+	var top := _funnel_h(CUP_R)
 	# rings: [radius, height, normal kind, color]; kind 0 = surface, 1 = wall (faces the center)
 	var rings := [
 		[0.0, -CUP_D, 0, cup_col],
@@ -1877,10 +1977,7 @@ func _add_cell(st: SurfaceTool, c: Vector3, col: Color) -> void:
 		[CUP_R, top, 1, cup_col],
 		[CUP_R, top, 0, col],
 	]
-	for k in range(1, 5):
-		var r := CUP_R + (DISH_R - CUP_R) * k / 4.0
-		rings.append([r, _dish_h(r), 0, col])
-	rings.append([-1.0, 0.0, 0, col])  # -1 = the edge of the cell
+	rings.append([-1.0, 0.0, 0, col.darkened(0.12)])  # -1 = the edge of the cell, at the funnel's height there
 	var segments: int = CUP_SEGMENTS[stage]
 	for i in segments:
 		var a0 := TAU * i / segments
@@ -1916,6 +2013,7 @@ func _ring_pt(c: Vector3, ring: Array, a: float) -> Vector3:
 			r = 0.5 * CELL / maxf(absf(dir.z), HEX_PITCH * absf(dir.x) + 0.5 * absf(dir.z))
 		else:
 			r = 0.5 * CELL / maxf(absf(dir.x), absf(dir.z))
+		return c + dir * r + Vector3(0.0, _funnel_h(r), 0.0)
 	return c + dir * r + Vector3(0.0, ring[1], 0.0)
 
 
@@ -1927,8 +2025,8 @@ func _ring_n(ring: Array, a: float) -> Vector3:
 	var slope := 0.0
 	if r > 0.0 and r < CUP_R + 0.001 and ring[1] < -CUP_D + 0.05:
 		slope = 0.12   # cup floor rises a little toward the wall
-	elif r > CUP_R - 0.001 and r < DISH_R:
-		slope = 2.0 * DISH_D * r / (DISH_R * DISH_R)
+	elif r != 0.0:
+		slope = FUNNEL_SLOPE
 	return Vector3(-dir.x * slope, 1.0, -dir.z * slope).normalized()
 
 
@@ -2642,7 +2740,8 @@ func _draw_rules() -> void:
 		["投げ方", "向き、角度、強さの順にクリックで決めて、ボールを手前の床に叩きつける。跳ね返ったボールが奥のマスへ飛んでいく。"],
 		["得点", "自分のボールが%sに 2 つ以上並ぶと、そのマスの数字の合計が得点。" % ("縦か斜め" if hex else "縦か横")
 			+ "\n%sがぜんぶ揃うと BINGO！ 得点 %d 倍。" % ["%d マス以上の列" % HEX_BINGO_MIN if hex else "1 列", BoardSim.BINGO_MULT]],
-		["はずれ", "場外：台の縁から落ちた\nとどかず：マスまで届かなかった\nかぶり：もうボールがあるマスに入った\nノーバウンド：床で跳ねずにマスへ入った"
+		["はずれ", "場外：台の縁から落ちた\nとどかず：マスまで届かなかった\nノーバウンド：床で跳ねずにマスへ入った"
+			+ "\nマスの上を低く通ったボールは、近くの空いた穴に必ず落ちる。"
 			+ "\nはずれると、相手が光る %d マスから 1 つ選んでボールを置ける。" % GIFT_CHOICES],
 		["目的の札", "毎ラウンド %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % CHOICES
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
