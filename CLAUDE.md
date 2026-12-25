@@ -42,6 +42,7 @@ There are two versions:
   side a bit so the drop shows, and follows the ball after a throw (`_move_camera`). `_predict`
   repeats the physics numbers to draw the arrow, so change both together. It ends at the first
   bounce: the owner found the hops after it gave the answer away (F1 shows them for debugging).
+  The dashed direction line fades out before the grid (`AIM_LINE_FADE` .. `AIM_LINE_END`) for the same reason.
   A ball must touch the floor (`meta "floor"`) before it
   counts on the grid, else `MISS_NOBOUNCE`.
 - Gimmicks are bodies with `meta "gimmick"`; their extra kick (bumper, trampoline, spinner
