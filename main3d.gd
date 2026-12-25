@@ -52,6 +52,8 @@ const TABLE_THICK := 0.3
 const RAIL_H := 0.15
 const SIDE_COLOR := Color("1f4a36")   # the plain table beside the grid
 const HAND := Vector3(0.0, 2.4, 1.0)   # up high, so the drop can be seen
+const AIM_LINE_FADE := 1.0       # the direction line starts to fade this far from the hand
+const AIM_LINE_END := 4.5        # and is gone here, before the grid
 
 # cups: each cell is a shallow dish (DISH_R, DISH_D) with a cup (CUP_R, CUP_D) in its middle
 const CUP_R := 0.25
@@ -2022,13 +2024,16 @@ func _draw_hud() -> void:
 
 
 func _draw_aim() -> void:
-	# the direction, as a dashed line on the floor up to the grid
+	# the direction, as a dashed line on the floor. It fades out well before the grid, because
+	# a line all the way there made aiming too easy.
 	var from := Vector2(HAND.x, HAND.z)
-	for k in 20:
-		var a := from + aim_dir * (0.5 + k * 0.6)
+	var dist := 0.5
+	while dist < AIM_LINE_END:
+		var a := from + aim_dir * dist
 		var b := a + aim_dir * 0.35
-		if b.y > GRID_Z0:
-			hud.draw_line(_proj(Vector3(a.x, 0.0, a.y)), _proj(Vector3(b.x, 0.0, b.y)), Color(1, 1, 1, 0.35), 3.0)
+		var fade := 1.0 - smoothstep(AIM_LINE_FADE, AIM_LINE_END, dist + 0.175)
+		hud.draw_line(_proj(Vector3(a.x, 0.0, a.y)), _proj(Vector3(b.x, 0.0, b.y)), Color(1, 1, 1, 0.45 * fade), 3.0)
+		dist += 0.6
 	_draw_gauges()
 	if aim_step == Aim.DIR:
 		return
