@@ -248,7 +248,9 @@ const STAGES := {
 const HEX_BINGO_MIN := 4         # the short lines at the corners of the hex stage are no BINGO
 const GOAL_STEAL := 0.5
 const GOAL_LAST_MULT := 2
-const GOAL_MAX_NEED := 3         # cards that need more new balls than this are not offered
+# Cards that need more new balls than one side throws in a round are not offered. So round 1 has
+# only the easy cards, and the bigger shapes come once balls have piled up.
+const GOAL_MAX_NEED := SHOTS_PER_ROUND
 const GOAL_NEVER := 99
 const POP_MSEC := 700
 
