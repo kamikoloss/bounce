@@ -32,7 +32,11 @@ There are two versions:
   loop over `board_cells`, never over all `COLS * ROWS`. Everything that depends on the shape is under
   "board shape" (`_cell_of`, `_cell_center3`, `_cell_corners`, `_find_lines`). Hex lines run three ways, and a
   BINGO needs a full line of `HEX_BINGO_MIN` (4) or more.
-- Grid: one mesh of cells built in rings (cup floor, cup wall, dish, square edge) in
+- Every ball that comes by low over the grid ends up in a free cup; the owner hated balls stopping between cups.
+  Two parts: each cell is a funnel sloping up to its corners (`FUNNEL_SLOPE`), and `_pull_to_cup` steers slow balls
+  (`PULL_CATCH`), stops them at the grid's edges, and hops them over a ball that is in the way. Fast balls roll on, or every
+  shot would end in the first row. "かぶり" can therefore only happen when every cup is taken.
+- Grid: one mesh of cells built in rings (cup floor, cup wall, funnel, cell edge) in
   `_add_cell`; the same mesh is the trimesh collision. Rebuilt per game (`_paint_grid`) for
   the cell-value colors. Triangles are wound by `_tri` from the wanted normal.
 - Throw: three clicks (`aim_step`): direction by mouse, then two swinging gauges, angle (`MIN_TILT`
