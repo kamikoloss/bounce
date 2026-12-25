@@ -2647,7 +2647,7 @@ func _draw_rules() -> void:
 		["目的の札", "毎ラウンド %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % CHOICES
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
 			+ "\n前のラウンドから盤にある自分のボールも数える。数えているボールは金色の輪で光る。"
-			+ "\nラウンドの終わりに達成していれば札の点が入る。未達成で相手がその形を作っていたら、相手が半分を横取り。"
+			+ "\nラウンドの終わりに達成していれば札の点が入る（いくつ作っても 1 回分）。未達成で相手がその形を作っていたら、相手が半分を横取り。"
 			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
 		["ギミック", "毎ラウンド、お互い 1 つずつ置く。マスの上には置けない。右クリックかホイールで回転。\n空中のものは棒で床に立つ。棒の根元の位置を決める。"],
 		["キー", "H：ルール　R：やり直し・ステージ選び\nスペース：投げるときのクリックの代わり\nF1：バウンドの目安（デバッグ）"],
@@ -2690,10 +2690,7 @@ func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool, t: int) ->
 	_text(goal_cards[goal].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
 	var done := _goal_progress(goal, board_grid, t)
 	var at := r.position + Vector2(14, 91)
-	if done.need == 0:
-		_text("達成中！ このまま終われば +%d" % _goal_value(goal), at, 15, GOLD, -1, bold)
-		return
-	if _goal_need(goal, board_grid, 1 - t) == 0:
+	if done.need > 0 and _goal_need(goal, board_grid, 1 - t) == 0:
 		_text("%sが達成中！ このままだと横取り +%d" % [TEAM_NAME[1 - t], int(_goal_value(goal) * GOAL_STEAL)], at, 14, Color("ff9d8a"), -1, bold)
 		return
 	if done.need == GOAL_NEVER:
@@ -2704,6 +2701,9 @@ func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool, t: int) ->
 		var dot := at + Vector2(7 + i * 19, -5)
 		hud.draw_circle(dot, 7.0, TEAM_COLOR[t] if i < have else Color(1, 1, 1, 0.12))
 		hud.draw_arc(dot, 7.0, 0, TAU, 20, GOLD if i < have else Color(1, 1, 1, 0.45), 2.0, true)
+	if done.need == 0:  # a card pays once, however often its shape is made
+		_text("%d/%d 達成！ 点は 1 回分だけ" % [done.n, done.n], at + Vector2(86, 0), 14, GOLD, -1, bold)
+		return
 	_text("%d / %d 個" % [have, done.n], at + Vector2(88, 0), 15, Color.WHITE, -1, bold)
 	_text("あと %d つ" % done.need, at + Vector2(170, 0), 15, GOLD if done.need == 1 else Color(1, 1, 1, 0.75), -1, bold)
 
