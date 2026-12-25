@@ -97,20 +97,46 @@ const WALL_LEN := 1.4
 const WALL_T := 0.12
 const WALL_H := 0.45
 const SPIN_LEN := 1.8            # tip to tip
-const SPIN_SPEED := 3.5          # rad/s, only while balls are moving
+const SPIN_SPEED := 3.5          # rad/s, all the time
 const SPIN_POP := 3.3
 const TRAMP_R := 0.45
 const TRAMP_H := 0.1
 const TRAMP_VY := 9.0            # a ball touching a trampoline is launched up at least this fast
 const RAMP_SIZE := Vector3(1.0, 0.38, 0.9)  # length (along its facing), height, width
-const GIMMICK_TYPES := ["bumper", "wall", "spinner", "trampoline", "ramp"]
-const GIMMICK_NAME := {"bumper": "バンパー", "wall": "かべ", "spinner": "回転羽", "trampoline": "ぽんぽこ台", "ramp": "ジャンプ台"}
+const FAN_SIZE := Vector3(0.8, 0.9, 0.24)     # width, height, depth
+const FAN_RANGE := 3.0           # how far the wind reaches
+const FAN_WIND := 20.0           # m/s^2 right in front of it, fading to a quarter at the end
+const WIND_LINE_GAP := 0.7       # between the streaks that show the wind
+const STICKY_R := 0.6
+const STICKY_H := 0.03
+const STICKY_KEEP := 0.25        # how much speed is left after touching it
+# In the air: each one stands on a thin pole, and the mouse places the foot of the pole. Balls mostly
+# fly 0.5 to 1.5 m high over the floor in front of the grid, so that's where these are.
+const POLE_R := 0.035
+const BALLOON_R := 0.32
+const RING_R := 0.55             # middle of the tube
+const RING_TUBE := 0.05
+const RING_BOOST := 1.4          # a ball going through leaves this much faster, straight along the ring
+const RING_MIN_SPEED := 6.0
+const MAGNET_R := 0.22
+const MAGNET_RANGE := 1.7
+const MAGNET_PULL := 13.0        # m/s^2 close to it, fading to 0. Less than GRAVITY, so no ball can hang there
+const AIR_Y := {"balloon": 1.1, "ring": 1.15, "magnet": 1.3}   # middle of each one that floats
+const FIELD_MIN_Y := 0.2         # wind and magnets leave lower balls alone, so none is pulled out of a cup
+const GIMMICK_TYPES := ["bumper", "wall", "spinner", "trampoline", "ramp", "fan", "sticky", "balloon", "ring", "magnet"]
+const GIMMICK_NAME := {"bumper": "バンパー", "wall": "かべ", "spinner": "回転羽", "trampoline": "ぽんぽこ台", "ramp": "ジャンプ台",
+	"fan": "扇風機", "sticky": "ねばねば床", "balloon": "うきバンパー", "ring": "加速リング", "magnet": "じしゃく玉"}
 const GIMMICK_DESC := {
 	"bumper": "当たると勢いよく弾いて跳ね上げる",
 	"wall": "ボールを反射する。回転できる",
-	"spinner": "ボールが動く間ぐるぐる回って打ち返す",
+	"spinner": "ずっとぐるぐる回って打ち返す",
 	"trampoline": "乗ったボールを高く跳ね上げる",
 	"ramp": "転がってきたボールを飛ばす。向きを変えられる",
+	"fan": "前を飛ぶボールを風で流す。向きを変えられる",
+	"sticky": "落ちたボールの勢いを止める",
+	"balloon": "空中。当たるとどの向きにも強く弾く",
+	"ring": "空中。くぐると輪の向きへ加速。向きを変えられる",
+	"magnet": "空中。近くを飛ぶボールを引き寄せる",
 }
 const PLACE_MIN := Vector2(-TABLE_HALF_W + 0.35, GRID_Z0 + 0.35)  # gimmicks go anywhere on the floor
 const PLACE_MAX := Vector2(TABLE_HALF_W - 0.35, -2.8)              # off the cells, but clear of the first bounce
@@ -332,6 +358,7 @@ var autoplay := false
 var realtime := false
 var calib := false
 var mousebot := false                      # --mousebot: plays your side with fake mouse events (tests input)
+var only_gimmicks: Array = []              # --gimmicks a,b,c: only offer these (for testing)
 var shot_dir := ""                         # --shots <dir>: save screenshots there
 var shot_n := 0
 var shots_taken := 0
@@ -367,6 +394,9 @@ func _ready() -> void:
 	if si >= 0 and si + 1 < args.size():
 		shot_dir = args[si + 1]
 		DirAccess.make_dir_recursive_absolute(shot_dir)
+	var oi := args.find("--gimmicks")
+	if oi >= 0 and oi + 1 < args.size():
+		only_gimmicks = Array(args[oi + 1].split(",")).filter(func(g): return g in GIMMICK_TYPES)
 	Engine.physics_ticks_per_second = PHYSICS_HZ
 	Engine.max_physics_steps_per_frame = 16
 	if (autoplay and not realtime) or calib:
@@ -462,6 +492,9 @@ func start_round() -> void:
 	choices = GIMMICK_TYPES.duplicate()
 	choices.shuffle()
 	choices.resize(CHOICES)
+	if not only_gimmicks.is_empty():
+		for i in CHOICES:
+			choices[i] = only_gimmicks[(round_i + i) % only_gimmicks.size()]
 	selected = 0
 	_set_ghost("")
 	goals = ["", ""]
@@ -722,14 +755,14 @@ func _spawn_ball(p: Vector3, v: Vector3, t: int, bounced: bool) -> Dictionary:
 	add_child(body)
 	body.global_position = p
 	body.linear_velocity = v
-	var b := {"body": body, "team": t, "bounced": bounced, "out": false, "cup": Vector2i(-1, -1), "out_at": Vector3.ZERO}
+	var b := {"body": body, "team": t, "bounced": bounced, "out": false, "cup": Vector2i(-1, -1), "out_at": Vector3.ZERO, "last": p}
 	body.body_entered.connect(_on_ball_hit.bind(b))
 	balls.append(b)
 	return b
 
 
 ## Contact effects: gimmicks kick the ball, and touching the floor counts as the bounce
-## a ball needs before a cup counts.
+## a ball needs before a cup counts. Wind, magnets and rings work without contact: see _apply_fields.
 func _on_ball_hit(other: Node, b: Dictionary) -> void:
 	var body: RigidBody3D = b.body
 	if not is_instance_valid(body):
@@ -752,21 +785,70 @@ func _on_ball_hit(other: Node, b: Dictionary) -> void:
 			v.y = maxf(absf(v.y), TRAMP_VY)
 		"spinner":
 			v.y = maxf(v.y, SPIN_POP)
+		"sticky":
+			v *= STICKY_KEEP
+			body.angular_velocity *= STICKY_KEEP
+		"balloon":
+			var n := (body.global_position - _air_center(other)).normalized()
+			var vn := v.dot(n)
+			v += n * (maxf(absf(vn), BUMPER_KICK) - vn)
 		_:
 			return
 	body.linear_velocity = v
 
 
+## The middle of a gimmick that floats on a pole.
+func _air_center(node: Node3D) -> Vector3:
+	return node.global_position + Vector3(0, AIR_Y[node.get_meta("gimmick")], 0)
+
+
+## Gimmicks that work without touching the ball: the fan's wind, the magnet's pull, and the ring.
+func _apply_fields(delta: float) -> void:
+	for b in balls:
+		var body: RigidBody3D = b.body
+		if b.out:
+			continue
+		var p := body.global_position
+		var from: Vector3 = b.last
+		b.last = p
+		if p.y < FIELD_MIN_Y:
+			continue
+		for g in gimmicks:
+			var node: Node3D = g.node
+			var ahead := -node.global_basis.z
+			match String(g.type):
+				"fan":
+					var d := p - node.global_position
+					var far := d.dot(ahead)
+					if far > 0.0 and far < FAN_RANGE and absf(d.dot(node.global_basis.x)) < FAN_SIZE.x * 0.5 + BALL_R and d.y < FAN_SIZE.y + BALL_R:
+						body.linear_velocity += ahead * FAN_WIND * lerpf(1.0, 0.25, far / FAN_RANGE) * delta
+				"magnet":
+					var d := _air_center(node) - p
+					if d.length() < MAGNET_RANGE:
+						body.linear_velocity += d.normalized() * MAGNET_PULL * (1.0 - d.length() / MAGNET_RANGE) * delta
+				"ring":
+					var c := _air_center(node)
+					var side0 := (from - c).dot(ahead)
+					var side1 := (p - c).dot(ahead)
+					if (side0 < 0.0) == (side1 < 0.0):
+						continue
+					if from.lerp(p, side0 / (side0 - side1)).distance_to(c) > RING_R:
+						continue
+					var v := body.linear_velocity
+					var out := ahead * signf(side1 - side0) * maxf(Vector2(v.x, v.z).length() * RING_BOOST, RING_MIN_SPEED)
+					body.linear_velocity = Vector3(out.x, v.y, out.z)
+
+
 func _physics_process(delta: float) -> void:
 	if get_tree().paused:
 		return
-	if state == State.ROLLING or calib:
-		for g in gimmicks:
-			if g.type == "spinner":
-				(g.node as Node3D).rotate_y(SPIN_SPEED * delta)
+	for g in gimmicks:
+		if g.type == "spinner":
+			(g.node as Node3D).rotate_y(SPIN_SPEED * delta)
 	if state != State.ROLLING:
 		return
 	roll_time += delta
+	_apply_fields(delta)
 	if _track_balls(delta) or roll_time > MAX_ROLL_TIME:
 		if roll_time > MAX_ROLL_TIME:
 			for b in balls:
@@ -1325,8 +1407,13 @@ func _footprint(type: String, rot: float) -> PackedVector2Array:
 			half = Vector2(WALL_LEN, WALL_T) * 0.5
 		"ramp":
 			half = Vector2(RAMP_SIZE.z, RAMP_SIZE.x) * 0.5
+		"fan":
+			half = Vector2(FAN_SIZE.x, FAN_SIZE.z) * 0.5
+		"ring":
+			half = Vector2(RING_R + RING_TUBE, RING_TUBE)
 		_:
-			var r: float = {"bumper": BUMPER_R, "trampoline": TRAMP_R, "spinner": SPIN_LEN * 0.5}[type]
+			var r: float = {"bumper": BUMPER_R, "trampoline": TRAMP_R, "spinner": SPIN_LEN * 0.5, "sticky": STICKY_R,
+				"balloon": BALLOON_R, "magnet": MAGNET_R}[type]
 			for i in 32:
 				pts.append(Vector2.from_angle(TAU * i / 32.0) * r)
 			return pts
@@ -1906,11 +1993,76 @@ func _make_gimmick(type: String, team: int, is_ghost: bool) -> Node3D:
 				cs.position = mi.position
 				body.add_child(cs)
 			_part(body, _box(Vector3(RAMP_SIZE.z, 0.03, 0.06), false), Vector3(0, RAMP_SIZE.y, -RAMP_SIZE.x * 0.5 + 0.03), tint, true)
+		"fan":
+			bounce = 0.5
+			var mid := FAN_SIZE.y * 0.5
+			_part(body, _box(FAN_SIZE), Vector3(0, mid, 0), Color(Color("3f8fb5"), a), is_ghost)
+			_part(body, _box(Vector3(FAN_SIZE.x + 0.02, 0.05, FAN_SIZE.z + 0.02), false), Vector3(0, FAN_SIZE.y, 0), tint, true)
+			var face := -FAN_SIZE.z * 0.5
+			_part(body, _cyl(FAN_SIZE.x * 0.45, FAN_SIZE.z + 0.01, false), Vector3(0, mid, 0), Color(Color("15303f"), a), true)
+			(body.get_child(-1) as Node3D).rotation.x = PI / 2.0
+			var blades := Node3D.new()   # turned in _process; they show on both sides
+			blades.name = "blades"
+			blades.position = Vector3(0, mid, 0)
+			for k in 2:
+				_part(blades, _box(Vector3(FAN_SIZE.x * 0.8, 0.13, FAN_SIZE.z + 0.05), false), Vector3.ZERO, Color(Color("e4f6ff"), a), true)
+				(blades.get_child(-1) as Node3D).rotation.z = k * PI / 2.0
+			body.add_child(blades)
+			var wind := Node3D.new()   # streaks along the wind, moved in _process
+			wind.name = "wind"
+			for k in 9:
+				var at := Vector3((k % 3 - 1) * 0.28, 0.3 + (k * 2 % 3) * 0.22, face - (k / 3 + 0.5 + (k % 3) / 3.0) * WIND_LINE_GAP)
+				_part(wind, _box(Vector3(0.02, 0.02, 0.35), false), at, Color(0.85, 0.96, 1.0, 0.4), true)
+			body.add_child(wind)
+		"sticky":
+			bounce = 0.0
+			_part(body, _cyl(STICKY_R, STICKY_H), Vector3(0, STICKY_H * 0.5, 0), Color(Color("a6c93a"), a), is_ghost)
+			for q in [Vector3(-0.2, 0.17, 0.14), Vector3(0.23, 0.13, 0.05), Vector3(0.02, 0.1, -0.3), Vector3(0.12, 0.08, 0.36)]:  # x, radius, z
+				_part(body, _cyl(q.y, 0.01, false), Vector3(q.x, STICKY_H + 0.005, q.z), Color(Color("d7ee7a"), a), true)
+			_part(body, _cyl(STICKY_R + 0.03, 0.015, false), Vector3(0, 0.0075, 0), tint, true)
+		"balloon":
+			bounce = 0.9
+			var c := Vector3(0, AIR_Y[type], 0)
+			_add_pole(body, AIR_Y[type] - BALLOON_R, tint, is_ghost)
+			_part(body, _ball(BALLOON_R), c, Color(Color("ff9f1c"), a), is_ghost)
+			_part(body, _cyl(BALLOON_R + 0.015, 0.09, false), c, Color(Color("ffd166"), a), true)
+		"ring":
+			bounce = 0.6
+			_add_pole(body, AIR_Y[type] - RING_R - RING_TUBE, tint, is_ghost)
+			var tm := TorusMesh.new()
+			tm.inner_radius = RING_R - RING_TUBE
+			tm.outer_radius = RING_R + RING_TUBE
+			tm.rings = 32
+			tm.ring_segments = 10
+			_part(body, [tm, null if is_ghost else tm.create_trimesh_shape()], Vector3(0, AIR_Y[type], 0), Color(Color("3ddc97"), a), is_ghost)
+			for part in body.get_children().slice(-1 if is_ghost else -2):  # stand it up: mesh and shape
+				(part as Node3D).rotation.x = PI / 2.0
+		"magnet":
+			bounce = 0.4
+			var c := Vector3(0, AIR_Y[type], 0)
+			_add_pole(body, AIR_Y[type] - MAGNET_R, tint, is_ghost)
+			_part(body, _ball(MAGNET_R), c, Color(Color("d9364f"), a), is_ghost)
+			_part(body, _cyl(MAGNET_R + 0.012, 0.07, false), c, Color(Color("f2f2f2"), a), true)
+			_part(body, _ball(MAGNET_RANGE, false), c, Color(1.0, 0.45, 0.55, 0.1 if is_ghost else 0.05), true)   # its reach
+			(body.get_child(-1) as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if body is StaticBody3D or body is AnimatableBody3D:
 		var mat := PhysicsMaterial.new()
 		mat.bounce = bounce
 		(body as StaticBody3D).physics_material_override = mat
 	return body
+
+
+## The pole under a floating gimmick, with a foot in the team's color. A body of its own, so touching
+## it doesn't set off the gimmick.
+func _add_pole(body: Node3D, height: float, tint: Color, is_ghost: bool) -> void:
+	var pole: Node3D = Node3D.new() if is_ghost else StaticBody3D.new()
+	_part(pole, _cyl(POLE_R, height), Vector3(0, height * 0.5, 0), Color(Color("8a5a35"), tint.a), is_ghost)
+	_part(pole, _cyl(0.16, 0.02, false), Vector3(0, 0.01, 0), tint, true)
+	if pole is StaticBody3D:
+		var mat := PhysicsMaterial.new()
+		mat.bounce = GRID_BOUNCE
+		(pole as StaticBody3D).physics_material_override = mat
+	body.add_child(pole)
 
 
 ## mesh_and_shape: [Mesh, Shape3D or null]
@@ -1938,6 +2090,18 @@ func _cyl(r: float, h: float, with_shape := true) -> Array:
 		cs.radius = r
 		cs.height = h
 		s = cs
+	return [m, s]
+
+
+func _ball(r: float, with_shape := true) -> Array:
+	var m := SphereMesh.new()
+	m.radius = r
+	m.height = r * 2.0
+	var s: Shape3D = null
+	if with_shape:
+		var ss := SphereShape3D.new()
+		ss.radius = r
+		s = ss
 	return [m, s]
 
 
@@ -1974,6 +2138,11 @@ func _process(delta: float) -> void:
 	if state == State.AIM:
 		_update_aim(delta)
 	_move_camera(delta)
+	for g in gimmicks:
+		if g.type == "fan":
+			_turn_fan(g.node, delta)
+	if ghost != null and ghost_type == "fan":
+		_turn_fan(ghost, delta)
 	var waiting := -1
 	if state == State.AIM:
 		waiting = PLAYER
@@ -1997,6 +2166,13 @@ func _process(delta: float) -> void:
 		for i in STAGES.size():
 			if _card_rect(i).has_point(mouse) and STAGES.keys()[i] != stage:
 				_set_stage(STAGES.keys()[i])
+
+
+## Looks only: the wind itself is in _apply_fields.
+func _turn_fan(node: Node3D, delta: float) -> void:
+	(node.get_node("blades") as Node3D).rotate_z(14.0 * delta)
+	var wind := node.get_node("wind") as Node3D
+	wind.position.z = -fposmod(-wind.position.z + 2.5 * delta, WIND_LINE_GAP)
 
 
 func _move_camera(delta: float) -> void:
@@ -2248,7 +2424,7 @@ func _draw_panels() -> void:
 			_panel(r, Color(1, 1, 1, 0.3), i == selected)
 			_draw_gimmick_icon(choices[i], r.position + Vector2(46, r.size.y / 2.0))
 			_text(GIMMICK_NAME[choices[i]], r.position + Vector2(84, 30), 19, Color.WHITE)
-			_text(GIMMICK_DESC[choices[i]], r.position + Vector2(84, 56), 13, Color(1, 1, 1, 0.7), r.size.x - 92)
+			hud.draw_multiline_string(font, r.position + Vector2(84, 50), GIMMICK_DESC[choices[i]], HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 92, 13, 2, Color(1, 1, 1, 0.7))
 	elif state == State.GOAL:
 		_text("目的の札を選ぶ", title, 18, Color.WHITE)
 		_draw_map_legend(title + Vector2(146, -1))
@@ -2433,7 +2609,7 @@ func _draw_rules() -> void:
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
 			+ "\nラウンドの終わりに達成していれば札の点が入る。未達成で相手がその形を作っていたら、相手が半分を横取り。"
 			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
-		["ギミック", "毎ラウンド、お互い 1 つずつ置く。マスの上には置けない。右クリックかホイールで回転。"],
+		["ギミック", "毎ラウンド、お互い 1 つずつ置く。マスの上には置けない。右クリックかホイールで回転。\n空中のものは棒で床に立つ。棒の根元の位置を決める。"],
 		["キー", "H：ルール　R：やり直し・ステージ選び\nスペース：投げるときのクリックの代わり\nF1：バウンドの目安（デバッグ）"],
 	]
 	var w := RULES_BOX.size.x / 2.0 - 52.0
@@ -2550,6 +2726,38 @@ func _draw_gimmick_icon(type: String, c: Vector2) -> void:
 		"ramp":
 			hud.draw_colored_polygon(PackedVector2Array([c + Vector2(-26, 14), c + Vector2(26, 14), c + Vector2(26, -14)]), Color("4dd0a8"))
 			hud.draw_arc(c + Vector2(20, -14), 18, -PI * 0.9, -PI * 0.4, 8, Color.WHITE, 2.0)
+		"fan":
+			hud.draw_rect(Rect2(c + Vector2(-28, -22), Vector2(14, 44)), Color("3f8fb5"))
+			for k in 3:
+				var y := (k - 1) * 14.0
+				hud.draw_line(c + Vector2(-8, y), c + Vector2(20, y), Color("e4f6ff"), 3.0)
+				hud.draw_colored_polygon(PackedVector2Array([c + Vector2(28, y), c + Vector2(18, y - 5), c + Vector2(18, y + 5)]), Color("e4f6ff"))
+		"sticky":
+			hud.draw_circle(c, 25, Color("a6c93a"))
+			hud.draw_circle(c + Vector2(-8, 6), 8, Color("d7ee7a"))
+			hud.draw_circle(c + Vector2(9, 1), 6, Color("d7ee7a"))
+			hud.draw_circle(c + Vector2(-1, -13), 5, Color("d7ee7a"))
+		"balloon":
+			_draw_pole_icon(c)
+			hud.draw_circle(c + Vector2(0, -10), 18, Color("ff9f1c"))
+			hud.draw_rect(Rect2(c + Vector2(-18, -13), Vector2(36, 6)), Color("ffd166"))
+		"ring":
+			_draw_pole_icon(c)
+			hud.draw_circle(c + Vector2(0, -10), 20, Color("1b2230"))
+			hud.draw_arc(c + Vector2(0, -10), 19, 0.0, TAU, 28, Color("3ddc97"), 5.0)
+		"magnet":
+			_draw_pole_icon(c)
+			hud.draw_circle(c + Vector2(0, -10), 12, Color("d9364f"))
+			hud.draw_rect(Rect2(c + Vector2(-12, -12), Vector2(24, 4)), Color("f2f2f2"))
+			for k in 2:
+				hud.draw_arc(c + Vector2(0, -10), 19 + k * 7, -0.7, 0.7, 10, Color(1, 0.6, 0.68, 0.8 - k * 0.3), 2.0)
+				hud.draw_arc(c + Vector2(0, -10), 19 + k * 7, PI - 0.7, PI + 0.7, 10, Color(1, 0.6, 0.68, 0.8 - k * 0.3), 2.0)
+
+
+## The pole under the icon of a floating gimmick.
+func _draw_pole_icon(c: Vector2) -> void:
+	hud.draw_line(c + Vector2(0, -10), c + Vector2(0, 32), Color("b07a4d"), 4.0)
+	hud.draw_line(c + Vector2(-9, 32), c + Vector2(9, 32), Color("b07a4d"), 4.0)
 
 
 func _card_rect(i: int) -> Rect2:
@@ -2612,6 +2820,9 @@ func _run_mousebot() -> void:
 				for k in 20:
 					var p := Vector3(randf_range(PLACE_MIN.x, PLACE_MAX.x), 0.0, randf_range(PLACE_MIN.y, PLACE_MAX.y))
 					if _can_place(choices[selected], Vector2(p.x, p.z), ghost_rot):
+						_bot_move(_proj(p))
+						await _wait(0.2)
+						await _snap("player_place")
 						_bot_click(_proj(p), MOUSE_BUTTON_LEFT)
 						break
 			State.AIM:
