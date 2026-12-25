@@ -37,6 +37,7 @@ const CAMERA_LOOK := Vector3(0.2, 0.6, -4.2)
 # while a ball rolls, the camera moves in and follows it
 const ZOOM_NEAR := 0.3           # how far it goes toward the ball (0..1)
 const ZOOM_TURN := 0.75          # and how much it turns to look at it (0..1)
+const ZOOM_SHIFT := Vector2(0.9, 1.9)   # and how far it slides (right, up), so the grid stays clear of the scoreboard
 const ZOOM_RATE := 4.0           # how fast it moves in and out (per second)
 const CELL := 1.0
 const COLS := 5
@@ -221,7 +222,43 @@ const GAUGE_SEC := 0.9           # a gauge swings from empty to full in this tim
 const MAX_AIM_DEG := 35.0        # how far to the side a throw can point
 const POWER_GAUGE := Rect2(440, 680, 400, 22)
 const TILT_GAUGE := Rect2(776, 480, 164, 164)
-const PANEL_W := 330.0          # side panels; the table is seen between them
+
+# --- screen (1280x720) -------------------------------------------------------
+# The two scores face each other at the top middle; each side's things are below its own end.
+const COLUMN_W := 298.0          # the player's column at the left edge, the CPU's at the right
+const COLUMN_X := [16.0, 966.0]  # by team
+const BOARD_RECT := Rect2(250, 10, 780, 92)     # the scoreboard
+const SCORE_X := [548.0, 732.0]                 # middle of each score
+const FACE_X := [296.0, 984.0]
+const RULES_BUTTON := Rect2(1134, 670, 130, 36)
+const RULES_BOX := Rect2(170, 90, 940, 540)
+const AGAIN_BUTTON := Rect2(520, 470, 240, 50)
+const PANEL_COLOR := Color(0.07, 0.08, 0.12, 0.9)
+const GOLD := Color("ffe066")
+const BANNER_MSEC := 1200        # the band that says whose turn it is
+const SAY_MSEC := 3200           # how long a speech bubble stays
+const GAIN_MSEC := 1600          # the "+5" under a score
+## What the CPU says, one at random each time. The key is also when it is said (see _cpu_say).
+const CPU_LINES := {
+	"start": ["よろしくね！", "手加減しないよ！", "いい勝負にしよう！"],
+	"goal": ["この札にしよう", "これ、いけそう", "札はこれで決まり"],
+	"place": ["どこに置こうかな", "ここは邪魔かな？", "ふふ、置いちゃうよ"],
+	"think": ["うーん…", "どこを狙おう…", "ちょっと待ってね", "よーし…", "集中、集中…"],
+	"gift": ["ラッキー！", "ありがたくもらうね", "どこがいいかな"],
+	"scored": ["やった！", "いい感じ！", "どうだ！"],
+	"missed": ["あっ…", "しまった！", "うそでしょ…"],
+	"hurt": ["うまい！", "やるね…", "それは痛い…"],
+	"card": ["札、いただき！", "計画どおり！"],
+	"card_lost": ["その札、やられた…", "うわ、取られた！"],
+	"last": ["最終ラウンドだね", "ここからが本番！"],
+	"win": ["わたしの勝ち！", "もう一戦やる？"],
+	"lose": ["負けたー！もう一回！", "強いなあ…"],
+	"draw": ["引き分けかあ", "決着つけよう！"],
+}
+const CPU_MOOD := {
+	"gift": "happy", "scored": "happy", "card": "happy", "win": "happy", "start": "happy",
+	"missed": "sad", "hurt": "sad", "card_lost": "sad", "lose": "sad",
+}
 
 # --- CPU ---------------------------------------------------------------------
 const CPU_AIM_ERROR_DEG := 2.0
@@ -296,7 +333,14 @@ var shot_dir := ""                         # --shots <dir>: save screenshots the
 var shot_n := 0
 var shots_taken := 0
 var font: Font
+var bold: Font
 
+var rules_open := false                    # the game stands still while the rules are shown
+var shown_scores := [0.0, 0.0]             # what the scoreboard shows; runs after the real scores
+var last_scores := [0, 0]                  # to notice when a score changes
+var gains := [{}, {}]                      # by team: the last change, {"pts", "time"}
+var banner := {}                           # {"text", "col", "time"}
+var cpu_line := {}                         # {"key", "text", "time"}
 var camera: Camera3D
 var cam_zoom := 0.0                       # 0 = the whole table, 1 = close to the ball
 var cam_focus := HAND                      # follows the ball softly
@@ -330,6 +374,9 @@ func _ready() -> void:
 	var sf := SystemFont.new()
 	sf.font_names = PackedStringArray(["Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans CJK JP", "sans-serif"])
 	font = sf
+	bold = sf.duplicate()
+	(bold as SystemFont).font_weight = 700
+	process_mode = Node.PROCESS_MODE_ALWAYS  # so the rules can be closed again; see _show_rules
 	randomize()
 	_build_world()
 	var gi := args.find("--stage")
@@ -347,6 +394,12 @@ func _ready() -> void:
 ## Clears the table and lets the player pick the stage for the next game.
 func new_game() -> void:
 	game_id += 1
+	_show_rules(false)
+	shown_scores = [0.0, 0.0]
+	last_scores = [0, 0]
+	gains = [{}, {}]
+	banner = {}
+	cpu_line = {}
 	for b in balls:
 		b.body.queue_free()
 	balls.clear()
@@ -373,6 +426,7 @@ func new_game() -> void:
 		return
 	state = State.STAGE
 	message = "遊ぶステージを選ぼう。"
+	_cpu_say("start")
 
 
 ## Switches the board to a stage, with fresh cell values and its own goal cards.
@@ -408,6 +462,10 @@ func start_round() -> void:
 	selected = 0
 	_set_ghost("")
 	goals = ["", ""]
+	var last := round_i == ROUNDS - 1
+	_show_banner("最終ラウンド　札の点 %d 倍！" % GOAL_LAST_MULT if last else "ラウンド %d" % (round_i + 1), GOLD)
+	if last:
+		_cpu_say("last")
 	# whoever is behind picks a goal card first
 	var picker := CPU if scores[CPU] < scores[PLAYER] else PLAYER
 	if autoplay:
@@ -422,6 +480,8 @@ func start_round() -> void:
 		return
 	if picker == CPU:
 		_cpu_pick_goal(CPU)
+		if not last:
+			_cpu_say("goal")
 	goal_choices = _goal_options(PLAYER)
 	if goal_choices.is_empty():
 		_start_place()
@@ -435,6 +495,7 @@ func start_round() -> void:
 func _start_place() -> void:
 	if goals[CPU] == "":
 		_cpu_pick_goal(CPU)
+		_cpu_say("goal")
 	state = State.PLACE
 	_set_ghost(choices[selected])
 	message = "ラウンド %d：ギミックを 1 つ選んで、床かマスの上に置こう。\n右クリック / ホイールで回転。" % (round_i + 1)
@@ -449,6 +510,7 @@ func next_turn() -> void:
 		_end_round()
 		return
 	current_team = turn_order[turn_i]
+	_show_banner("%sの番" % TEAM_NAME[current_team], TEAM_COLOR[current_team])
 	if current_team == PLAYER and not autoplay:
 		state = State.AIM
 		_start_aim()
@@ -471,6 +533,7 @@ func _end_round() -> void:
 			continue
 		var pts := _goal_points_for(t, won)
 		goal_points[won] += pts
+		_cpu_say("card" if won == CPU else "card_lost")
 		if won == t:
 			notes.append("%sが「%s」達成！ +%d" % [TEAM_NAME[t], title, pts])
 		else:
@@ -692,6 +755,8 @@ func _on_ball_hit(other: Node, b: Dictionary) -> void:
 
 
 func _physics_process(delta: float) -> void:
+	if get_tree().paused:
+		return
 	if state == State.ROLLING or calib:
 		for g in gimmicks:
 			if g.type == "spinner":
@@ -756,9 +821,11 @@ func _resolve() -> void:
 	misses.reverse()  # remove from the back so earlier indices stay valid
 	var notes := []
 	miss_marks.clear()
+	var balls_lost_by_cpu := false
 	for i in misses:
 		var b: Dictionary = balls[i]
 		var loser: int = b.team
+		balls_lost_by_cpu = balls_lost_by_cpu or loser == CPU
 		var reason: int = occ.reasons[i]
 		gift_queue.append(1 - loser)
 		notes.append("%sのボールが%s → %sにボーナス配置！" % [TEAM_NAME[loser], MISS_TEXT[reason], TEAM_NAME[1 - loser]])
@@ -766,7 +833,12 @@ func _resolve() -> void:
 		miss_marks.append({"pos": at, "team": loser, "reason": reason, "time": Time.get_ticks_msec()})
 		(b.body as Node).queue_free()
 		balls.remove_at(i)
+	var before: Array = scores.duplicate()
 	_update_scores()
+	if not misses.is_empty():
+		_cpu_say("missed" if balls_lost_by_cpu else "gift")
+	elif scores[current_team] > before[current_team]:
+		_cpu_say("scored" if current_team == CPU else "hurt")
 	message = "\n".join(notes)
 	_log("shot by %s (%.1fs) -> %s | score %d - %d" % [TEAM_NAME[current_team], roll_time, message if message else "in", scores[0], scores[1]])
 	_snap("resolve")
@@ -818,8 +890,9 @@ func _game_over() -> void:
 		result = "あなたの勝ち！"
 	elif scores[CPU] > scores[PLAYER]:
 		result = "CPU の勝ち…"
-	message = "%s  %d - %d\nR キーでもう一度" % [result, scores[PLAYER], scores[CPU]]
-	_log("GAME OVER " + message.replace("\n", " "))
+	message = result
+	_cpu_say("win" if scores[CPU] > scores[PLAYER] else ("lose" if scores[PLAYER] > scores[CPU] else "draw"))
+	_log("GAME OVER %s  %d - %d" % [result, scores[PLAYER], scores[CPU]])
 	_log("shots_left=%s shots_taken=%d" % [shots_left, shots_taken])
 	if shots_left != [0, 0]:
 		push_error("game ended with balls left: %s" % [shots_left])
@@ -1004,6 +1077,8 @@ func _find_lines() -> void:
 func _cpu_turn(t: int) -> void:
 	state = State.CPU_THINK
 	message = "%sの番：考え中..." % TEAM_NAME[t]
+	if t == CPU:
+		_cpu_say("think")
 	var target := _cpu_pick_target(t)
 	var aim := _cpu_aim_at(target)
 	var power := clampf(aim.y + randf_range(-CPU_POWER_ERROR, CPU_POWER_ERROR), 0.0, 1.0)
@@ -1108,6 +1183,8 @@ func _animate(sec: float, step: Callable, eased := true) -> bool:
 		await get_tree().process_frame
 		if id != game_id:
 			return false
+		if get_tree().paused:
+			continue
 		t = minf(t + get_process_delta_time() / maxf(sec, 0.001), 1.0)
 		step.call(smoothstep(0.0, 1.0, t) if eased else t)
 	return true
@@ -1268,13 +1345,27 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.keycode == KEY_F1:
 			show_debug = not show_debug
 			return
-		if event.keycode == KEY_SPACE and state == State.AIM:
+		if event.keycode == KEY_H or (event.keycode == KEY_ESCAPE and rules_open):
+			_show_rules(not rules_open)
+			return
+		if event.keycode == KEY_SPACE and not rules_open and state == State.AIM:
 			_aim_click()
 			return
 	if not event is InputEventMouseButton:
 		return
 	var mb := event as InputEventMouseButton
+	var clicked := mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT
+	if rules_open:
+		if clicked:  # anywhere
+			_show_rules(false)
+		return
+	if clicked and RULES_BUTTON.has_point(mouse):
+		_show_rules(true)
+		return
 	match state:
+		State.OVER:
+			if clicked and AGAIN_BUTTON.has_point(mouse):
+				new_game()
 		State.STAGE:
 			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
 				for i in STAGES.size():
@@ -1327,6 +1418,7 @@ func _unhandled_input(event: InputEvent) -> void:
 func _cpu_place_then_start() -> void:
 	var id := game_id
 	message = "CPU がギミックの場所を考え中..."
+	_cpu_say("place")
 	await _cpu_place(CPU)
 	if id == game_id:
 		next_turn()
@@ -1843,6 +1935,11 @@ func _set_ghost(type: String, team := PLAYER) -> void:
 # --- per-frame visuals ---------------------------------------------------------
 
 func _process(delta: float) -> void:
+	hud.queue_redraw()
+	_follow_scores(delta)
+	if rules_open:
+		mouse = get_viewport().get_mouse_position()
+		return
 	if state == State.AIM:
 		_update_aim(delta)
 	_move_camera(delta)
@@ -1869,7 +1966,6 @@ func _process(delta: float) -> void:
 		for i in STAGES.size():
 			if _card_rect(i).has_point(mouse) and STAGES.keys()[i] != stage:
 				_set_stage(STAGES.keys()[i])
-	hud.queue_redraw()
 
 
 func _move_camera(delta: float) -> void:
@@ -1880,6 +1976,8 @@ func _move_camera(delta: float) -> void:
 		cam_focus = cam_focus.lerp(Vector3(p.x, maxf(p.y, 0.0) * 0.5, p.z), k)  # half the height, so hops don't shake it
 	camera.position = CAMERA_AT.lerp(cam_focus, ZOOM_NEAR * cam_zoom)
 	camera.look_at(CAMERA_LOOK.lerp(cam_focus, ZOOM_TURN * cam_zoom))
+	camera.h_offset = ZOOM_SHIFT.x * cam_zoom
+	camera.v_offset = ZOOM_SHIFT.y * cam_zoom
 
 
 func _proj(p: Vector3) -> Vector2:
@@ -1909,15 +2007,17 @@ func _draw_hud() -> void:
 	if aim_v != Vector3.ZERO and (state == State.AIM or state == State.CPU_THINK):
 		_draw_aim()
 	_draw_pops()
+	_draw_banner()
 	_draw_miss_marks()
 	_draw_panels()
 	_draw_cpu_cursor()
 	if show_debug:
-		_text("DEBUG: バウンド目安 ON（F1 で切り替え）", Vector2(346, 24), 15, Color("ffe066"))
+		_text("DEBUG: バウンド目安 ON（F1 で切り替え）", Vector2(440, 122), 15, GOLD)
 	if state == State.OVER:
-		var box := Rect2(330, 290, 620, 130)
-		hud.draw_rect(box, Color(0, 0, 0, 0.8))
-		hud.draw_multiline_string(font, box.position + Vector2(0, 52), message, HORIZONTAL_ALIGNMENT_CENTER, box.size.x, 34, -1, Color.WHITE)
+		_draw_result()
+	_draw_button(RULES_BUTTON, "ルール (H)")
+	if rules_open:
+		_draw_rules()
 
 
 func _draw_aim() -> void:
@@ -2057,85 +2157,280 @@ func _draw_miss_marks() -> void:
 		_text(label, at, 22, Color(1, 0.9, 0.4, a))
 
 
-func _draw_panels() -> void:
-	hud.draw_rect(Rect2(0, 0, PANEL_W, 720), Color(0.08, 0.09, 0.12, 0.85))
-	hud.draw_rect(Rect2(1280 - PANEL_W, 0, PANEL_W, 720), Color(0.08, 0.09, 0.12, 0.85))
-	_text("bounce 3D", Vector2(30, 56), 36, Color.WHITE)
-	_text("ラウンド %d / %d" % [mini(round_i + 1, ROUNDS), ROUNDS], Vector2(32, 92), 20, Color(1, 1, 1, 0.7))
-	_draw_team_box(PLAYER, Rect2(16, 110, PANEL_W - 32, 130))
-	_draw_team_box(CPU, Rect2(1280 - PANEL_W + 16, 110, PANEL_W - 32, 130))
+## The rules cover the screen and stop everything: physics, timers, the CPU and the gauges.
+func _show_rules(on: bool) -> void:
+	rules_open = on
+	get_tree().paused = on
 
+
+func _show_banner(text: String, col: Color) -> void:
+	banner = {"text": text, "col": col, "time": Time.get_ticks_msec()}
+
+
+func _cpu_say(key: String) -> void:
+	var said: String = cpu_line.get("text", "")
+	var options: Array = CPU_LINES[key].filter(func(l: String): return l != said)
+	cpu_line = {"key": key, "text": options.pick_random(), "time": Time.get_ticks_msec()}
+
+
+## Lets the scoreboard count up (or down) to the real scores and notes every change.
+func _follow_scores(delta: float) -> void:
+	for t in 2:
+		if scores[t] != last_scores[t]:
+			gains[t] = {"pts": scores[t] - last_scores[t], "time": Time.get_ticks_msec()}
+			last_scores[t] = scores[t]
+		shown_scores[t] = move_toward(shown_scores[t], scores[t], delta * maxf(12.0, absf(scores[t] - shown_scores[t]) * 4.0))
+
+
+## 0..1 over the given time since `time`, or 1 when it is over.
+func _age(time: int, msec: int) -> float:
+	return minf((Time.get_ticks_msec() - time) / float(msec), 1.0)
+
+
+func _draw_panels() -> void:
+	_draw_scoreboard()
+	_draw_cpu_bubble()
+	if state == State.OVER:
+		return
+	for t in 2:
+		if goals[t] != "":
+			_text("%sの札" % TEAM_NAME[t], Vector2(COLUMN_X[t] + 2, 134), 15, TEAM_COLOR[t].lightened(0.35))
+			_draw_goal_card(goals[t], Rect2(COLUMN_X[t], 142, COLUMN_W, 78), TEAM_COLOR[t], false)
+
+	var title := Vector2(COLUMN_X[PLAYER] + 2, 246)
 	if state == State.STAGE:
-		_text("ステージを選ぶ", Vector2(30, 272), 20, Color.WHITE)
+		_text("ステージを選ぶ", title, 18, Color.WHITE)
 		for i in STAGES.size():
 			var s: String = STAGES.keys()[i]
 			var r := _card_rect(i)
-			var on := s == stage
-			hud.draw_rect(r, Color(1, 1, 1, 0.16 if on else 0.06))
-			hud.draw_rect(r, Color("ffe066") if on else Color(1, 1, 1, 0.3), false, 2.0)
+			_panel(r, Color(1, 1, 1, 0.3), s == stage)
 			_draw_stage_icon(s, r.position + Vector2(39, r.size.y / 2.0))
 			_text(STAGES[s].name, r.position + Vector2(80, 32), 20, Color.WHITE)
 			_text(STAGES[s].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
 	elif state == State.PLACE:
-		_text("ギミックを選ぶ", Vector2(30, 272), 20, Color.WHITE)
+		_text("ギミックを選ぶ", title, 18, Color.WHITE)
 		for i in choices.size():
 			var r := _card_rect(i)
-			var on := i == selected
-			hud.draw_rect(r, Color(1, 1, 1, 0.16 if on else 0.06))
-			if on:
-				hud.draw_rect(r, Color("ffe066"), false, 2.0)
+			_panel(r, Color(1, 1, 1, 0.3), i == selected)
 			_draw_gimmick_icon(choices[i], r.position + Vector2(46, r.size.y / 2.0))
 			_text(GIMMICK_NAME[choices[i]], r.position + Vector2(84, 30), 19, Color.WHITE)
-			_text(GIMMICK_DESC[choices[i]], r.position + Vector2(84, 56), 13, Color(1, 1, 1, 0.7))
-
+			_text(GIMMICK_DESC[choices[i]], r.position + Vector2(84, 56), 13, Color(1, 1, 1, 0.7), r.size.x - 92)
 	elif state == State.GOAL:
-		_text("目的の札を選ぶ", Vector2(30, 272), 20, Color.WHITE)
+		_text("目的の札を選ぶ", title, 18, Color.WHITE)
 		for i in goal_choices.size():
 			_draw_goal_card(goal_choices[i], _card_rect(i), Color.WHITE, _card_rect(i).has_point(mouse))
+
+	if message != "":
+		# grows upward from the bottom left corner
+		var w := COLUMN_W - 28.0
+		var h := font.get_multiline_string_size(message, HORIZONTAL_ALIGNMENT_LEFT, w, 16).y
+		var box := Rect2(COLUMN_X[PLAYER], 704 - h - 22, COLUMN_W, h + 22)
+		_panel(box, Color(1, 1, 1, 0.2))
+		hud.draw_multiline_string(font, box.position + Vector2(14, 11 + font.get_ascent(16)), message, HORIZONTAL_ALIGNMENT_LEFT, w, 16, -1, Color.WHITE)
+
+
+## Both sides face to face: face, name and balls left at the ends, the scores in the middle,
+## and a bar below that leans toward the leader.
+func _draw_scoreboard() -> void:
+	var mid := BOARD_RECT.get_center().x
+	_panel(BOARD_RECT, Color(1, 1, 1, 0.25))
+	for t in 2:
+		var side := -1.0 if t == PLAYER else 1.0
+		var on := _active_team() == t
+		var half := Rect2(BOARD_RECT.position.x if t == PLAYER else mid + 46, BOARD_RECT.position.y, BOARD_RECT.size.x / 2.0 - 46, BOARD_RECT.size.y)
+		_panel(half, Color(TEAM_COLOR[t], 1.0 if on else 0.35), false, Color(TEAM_COLOR[t], 0.35 if on else 0.13))
+		_draw_face(t, Vector2(FACE_X[t], 54), 28.0)
+		# name and balls left, starting next to the face
+		var x: float = FACE_X[t] - side * 42.0
+		var name_w := bold.get_string_size(TEAM_NAME[t], HORIZONTAL_ALIGNMENT_LEFT, -1, 24).x
+		_text(TEAM_NAME[t], Vector2(x if t == PLAYER else x - name_w, 46), 24, Color.WHITE, -1, bold)
+		for i in ROUNDS * SHOTS_PER_ROUND:
+			var at := Vector2(x - side * (8.0 + i * 19.0), 70)
+			if i < shots_left[t]:
+				hud.draw_circle(at, 7.0, TEAM_COLOR[t])
+			else:
+				hud.draw_arc(at, 6.0, 0, TAU, 16, Color(1, 1, 1, 0.3), 1.5)
+		# the score jumps a little when it changes
+		var size := 54
+		if not gains[t].is_empty():
+			var age := _age(gains[t].time, GAIN_MSEC)
+			size += int(16.0 * maxf(1.0 - age * 4.0, 0.0))
+			if age < 1.0:
+				var pts: int = gains[t].pts
+				_text_mid("%+d" % pts, Vector2(SCORE_X[t], 140 - age * 8.0), 30, Color(GOLD if pts > 0 else Color("ff9a9a"), minf(3.0 - age * 3.0, 1.0)), bold)
+		_text_mid(str(roundi(shown_scores[t])), Vector2(SCORE_X[t], 73), size, Color.WHITE, bold)
+	var last := round_i >= ROUNDS - 1
+	_text_mid("最終" if last else "ラウンド", Vector2(mid, 34), 14, GOLD if last else Color(1, 1, 1, 0.7))
+	_text_mid("%d / %d" % [mini(round_i + 1, ROUNDS), ROUNDS], Vector2(mid, 54), 18, GOLD if last else Color.WHITE, bold)
+	_text_mid("VS", Vector2(mid, 84), 22, Color(1, 1, 1, 0.55), bold)
+	# the lead: even at 0 - 0, all the way at a lead of 30
+	var bar := Rect2(BOARD_RECT.position.x + 8, BOARD_RECT.end.y + 4, BOARD_RECT.size.x - 16, 6)
+	var cut := bar.size.x * (0.5 + clampf((shown_scores[PLAYER] - shown_scores[CPU]) / 30.0, -1.0, 1.0) * 0.45)
+	hud.draw_rect(Rect2(bar.position, Vector2(cut, bar.size.y)), TEAM_COLOR[PLAYER])
+	hud.draw_rect(Rect2(bar.position + Vector2(cut, 0), Vector2(bar.size.x - cut, bar.size.y)), TEAM_COLOR[CPU])
+	hud.draw_rect(Rect2(bar.position + Vector2(cut - 2, -3), Vector2(4, bar.size.y + 6)), Color.WHITE)
+
+
+## Whose move it is right now, -1 for nobody.
+func _active_team() -> int:
+	match state:
+		State.GOAL, State.PLACE, State.GIFT:
+			return PLAYER
+		State.AIM, State.CPU_THINK, State.ROLLING:
+			return current_team
+	return -1
+
+
+## "happy", "sad", "think" or "" (calm). The player's face mirrors what happened to the CPU.
+func _mood(t: int) -> String:
+	if state == State.OVER:
+		if scores[0] == scores[1]:
+			return ""
+		return "happy" if scores[t] > scores[1 - t] else "sad"
+	if t == CPU and state == State.CPU_THINK:
+		return "think"
+	if cpu_line.is_empty() or cpu_line.key == "start" or _age(cpu_line.time, SAY_MSEC) >= 1.0:
+		return ""
+	var mood: String = CPU_MOOD.get(cpu_line.key, "")
+	if t == PLAYER:
+		return {"happy": "sad", "sad": "happy", "": ""}[mood]
+	return mood
+
+
+## The player is a ball, the CPU a little robot.
+func _draw_face(t: int, c: Vector2, r: float) -> void:
+	var now := Time.get_ticks_msec() / 1000.0
+	var mood := _mood(t)
+	if mood == "happy":
+		c.y -= absf(sin(now * 9.0)) * r * 0.18
+	var col: Color = TEAM_COLOR[t]
+	if t == CPU:
+		hud.draw_line(c - Vector2(0, r * 0.8), c - Vector2(0, r * 1.2), col, r * 0.12)
+		hud.draw_circle(c - Vector2(0, r * 1.25), r * 0.17, GOLD if mood == "think" and sin(now * 10.0) > 0.0 else Color.WHITE)
+		_fill(Rect2(c - Vector2(r, r * 0.85), Vector2(r * 2.0, r * 1.7)), col, r * 0.45)
+		_fill(Rect2(c - Vector2(r * 0.78, r * 0.6), Vector2(r * 1.56, r * 1.2)), Color("12233a"), r * 0.3)
 	else:
-		_text("このラウンドの目的", Vector2(30, 272), 20, Color.WHITE)
-		for t in 2:
-			if goals[t] != "":
-				_draw_goal_card(goals[t], _card_rect(t), TEAM_COLOR[t], false)
-
-	# three cards need the room down to 545, otherwise it sits below the goal cards
-	var msg_y := 580.0 if state == State.PLACE or state == State.GOAL else 495.0
-	hud.draw_multiline_string(font, Vector2(24, msg_y), message, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 40, 17, -1, Color.WHITE)
-
-	var line_rule := "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n"
-	if stage == "hex":
-		line_rule = "・自分のボールが縦か斜めに 2 つ以上並ぶと、そのマスの数字の合計が得点\n・4 マス以上の列がぜんぶ揃うと BINGO！ 得点 x%d\n"
-	line_rule = line_rule % BoardSim.BINGO_MULT
-	var rules := "ルール\n" \
-		+ "・向き、角度、強さの順にクリックで決めて、ボールを手前の床に叩きつける。跳ね返ったボールがポンポン跳ねながら奥のマスへ飛んでいく\n" \
-		+ "・マスはお皿になっていて、真ん中のカップに入ると収まる。床で 1 回も跳ねずに入ったら「ノーバウンド」で無効\n" \
-		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
-		+ line_rule \
-		+ "・はずれたボールは消えて、相手がランダムに光る空きマス %d つから 1 つ選んでボールを置ける\n" % GIFT_CHOICES \
-		+ "・毎ラウンド、%d 種類の札からランダムに出る 3 枚のうち、目的の札を 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % [goal_cards.size(), GOAL_LAST_MULT] \
-		+ "・毎ラウンド、お互いギミックを 1 つずつ置く（床でもマスの上でも OK）\n" \
-		+ "・R キーでやり直し・ステージ選び / F1 でバウンド目安（デバッグ）"
-	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 12, -1, Color(1, 1, 1, 0.75))
-
-
-func _draw_team_box(t: int, r: Rect2) -> void:
-	var active := (state == State.AIM or state == State.CPU_THINK or state == State.ROLLING) and current_team == t
-	hud.draw_rect(r, Color(TEAM_COLOR[t], 0.18 if active else 0.08))
-	hud.draw_rect(r, Color(TEAM_COLOR[t], 0.9 if active else 0.4), false, 2.0)
-	hud.draw_circle(r.position + Vector2(24, 28), 9, TEAM_COLOR[t])
-	_text(TEAM_NAME[t], r.position + Vector2(42, 36), 22, Color.WHITE)
-	_text(str(scores[t]), r.position + Vector2(20, 96), 52, Color.WHITE)
-	_text("点", r.position + Vector2(20 + 32 * str(scores[t]).length(), 96), 20, Color(1, 1, 1, 0.7))
-	_text("残りボール %d" % shots_left[t], r.position + Vector2(r.size.x - 120, 96), 18, Color(1, 1, 1, 0.8))
+		hud.draw_circle(c, r, col)
+		hud.draw_circle(c + Vector2(-0.35, -0.5) * r, r * 0.2, Color(1, 1, 1, 0.35))
+	var ink := Color("9be0ff") if t == CPU else Color("40120d")
+	var w := r * 0.12
+	var look := Vector2(sin(now * 2.3) * r * 0.12, -r * 0.08) if mood == "think" else Vector2.ZERO
+	var blink := fmod(now + t * 1.7, 3.7) < 0.12
+	for side in [-1.0, 1.0]:
+		var eye: Vector2 = c + Vector2(side * r * 0.36, -r * 0.12) + look
+		if mood == "happy":
+			hud.draw_arc(eye + Vector2(0, r * 0.08), r * 0.17, PI, TAU, 10, ink, w)
+		elif blink:
+			hud.draw_line(eye - Vector2(r * 0.15, 0), eye + Vector2(r * 0.15, 0), ink, w)
+		else:
+			hud.draw_circle(eye, r * 0.14, ink)
+	var mouth := c + Vector2(0, r * 0.2)
+	match mood:
+		"happy":
+			hud.draw_arc(mouth, r * 0.28, 0.1, PI - 0.1, 12, ink, w)
+		"sad":
+			hud.draw_arc(mouth + Vector2(0, r * 0.32), r * 0.22, PI + 0.3, TAU - 0.3, 12, ink, w)
+		"think":
+			hud.draw_circle(mouth + Vector2(0, r * 0.12), r * 0.09, ink)
+		_:
+			hud.draw_arc(mouth - Vector2(0, r * 0.06), r * 0.25, 0.5, PI - 0.5, 10, ink, w)
 
 
-	if goals[t] != "" and state != State.OVER:
-		_text("札：%s +%d" % [goal_cards[goals[t]].name, _goal_value(goals[t])], r.position + Vector2(130, 34), 15, Color("ffe066"))
+func _draw_cpu_bubble() -> void:
+	if cpu_line.is_empty():
+		return
+	var age := _age(cpu_line.time, SAY_MSEC)
+	if age >= 1.0 and state != State.OVER and state != State.STAGE:
+		return
+	var w := font.get_string_size(cpu_line.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x + 28.0
+	var r := Rect2(1046, 28, w, 40)
+	_fill(r, Color.WHITE, 12)
+	hud.draw_colored_polygon(PackedVector2Array([Vector2(1048, 40), Vector2(1034, 50), Vector2(1048, 56)]), Color.WHITE)
+	_text(cpu_line.text, Vector2(r.position.x + 14, 54), 17, Color("1d2a3a"))
+
+
+## A band across the open floor that says whose turn it is. It slides in and fades out.
+func _draw_banner() -> void:
+	if banner.is_empty() or state == State.OVER:
+		return
+	var age := _age(banner.time, BANNER_MSEC)
+	if age >= 1.0:
+		return
+	var a := minf(age * 8.0, 1.0) * minf((1.0 - age) * 4.0, 1.0)
+	var h := 70.0 * minf(age * 8.0, 1.0)
+	var y := 420.0
+	hud.draw_rect(Rect2(0, y - h / 2.0, 1280, h), Color(PANEL_COLOR, 0.8 * a))
+	for edge in [-1.0, 1.0]:
+		hud.draw_rect(Rect2(0, y + edge * h / 2.0 - 2.0, 1280, 4), Color(banner.col, a))
+	_text_mid(banner.text, Vector2(640 - 220.0 * pow(1.0 - minf(age * 4.0, 1.0), 3.0), y + 14), 40, Color(1, 1, 1, a), bold)
+
+
+func _draw_result() -> void:
+	hud.draw_rect(Rect2(0, 0, 1280, 720), Color(0, 0, 0, 0.45))
+	var lead := signi(scores[PLAYER] - scores[CPU])
+	var col: Color = [TEAM_COLOR[CPU], Color.WHITE, TEAM_COLOR[PLAYER]][lead + 1]
+	var box := Rect2(340, 170, 600, 370)
+	_panel(box, col, false, Color(PANEL_COLOR, 0.97))
+	_text_mid(message, Vector2(640, 238), 44, col.lightened(0.3), bold)
+	for t in 2:
+		var x := 470.0 if t == PLAYER else 810.0
+		_draw_face(t, Vector2(x, 318), 42.0)
+		_text_mid(TEAM_NAME[t], Vector2(x, 392), 18, Color(1, 1, 1, 0.8))
+		_text_mid(str(scores[t]), Vector2(570.0 if t == PLAYER else 710.0, 342), 62, Color.WHITE, bold)
+		_text_mid("うち札 %d 点" % goal_points[t], Vector2(x, 418), 15, GOLD)
+	_text_mid("-", Vector2(640, 338), 48, Color(1, 1, 1, 0.5), bold)
+	_draw_button(AGAIN_BUTTON, "もう一度 (R)")
+
+
+func _draw_rules() -> void:
+	hud.draw_rect(Rect2(0, 0, 1280, 720), Color(0, 0, 0, 0.6))
+	_panel(RULES_BOX, Color(1, 1, 1, 0.4), false, Color(PANEL_COLOR, 0.98))
+	_text("ルール", RULES_BOX.position + Vector2(32, 50), 30, Color.WHITE, -1, bold)
+	_text("%s・クリックで閉じる" % STAGES[stage].name, RULES_BOX.position + Vector2(150, 48), 15, Color(1, 1, 1, 0.6))
+	var hex := stage == "hex"
+	var parts := [
+		["投げ方", "向き、角度、強さの順にクリックで決めて、ボールを手前の床に叩きつける。跳ね返ったボールが奥のマスへ飛んでいく。"],
+		["得点", "自分のボールが%sに 2 つ以上並ぶと、そのマスの数字の合計が得点。" % ("縦か斜め" if hex else "縦か横")
+			+ "\n%sがぜんぶ揃うと BINGO！ 得点 %d 倍。" % ["%d マス以上の列" % HEX_BINGO_MIN if hex else "1 列", BoardSim.BINGO_MULT]],
+		["はずれ", "場外：台の縁から落ちた\nとどかず：マスまで届かなかった\nかぶり：もうボールがあるマスに入った\nノーバウンド：床で跳ねずにマスへ入った"
+			+ "\nはずれると、相手が光る %d マスから 1 つ選んでボールを置ける。" % GIFT_CHOICES],
+		["目的の札", "毎ラウンド %d 枚から 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。" % CHOICES
+			+ "\nラウンドの終わりに達成していれば札の点が入る。未達成で相手がその形を作っていたら、相手が半分を横取り。"
+			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
+		["ギミック", "毎ラウンド、お互い 1 つずつ置く。床でもマスの上でも OK。右クリックかホイールで回転。"],
+		["キー", "H：ルール　R：やり直し・ステージ選び\nスペース：投げるときのクリックの代わり\nF1：バウンドの目安（デバッグ）"],
+	]
+	var w := RULES_BOX.size.x / 2.0 - 52.0
+	for col in 2:
+		var at := RULES_BOX.position + Vector2(32 + col * (w + 40), 98)
+		for part in parts.slice(col * 3, col * 3 + 3):
+			_text(part[0], at, 19, GOLD, -1, bold)
+			hud.draw_multiline_string(font, at + Vector2(0, 28), part[1], HORIZONTAL_ALIGNMENT_LEFT, w, 16, -1, Color(1, 1, 1, 0.9))
+			at.y += 28.0 + font.get_multiline_string_size(part[1], HORIZONTAL_ALIGNMENT_LEFT, w, 16).y + 22.0
+
+
+func _draw_button(r: Rect2, label: String) -> void:
+	_panel(r, Color(1, 1, 1, 0.5), r.has_point(mouse))
+	_text_mid(label, r.get_center() + Vector2(0, 6), 17, Color.WHITE, bold)
+
+
+## A rounded box with an outline, which turns gold when it is picked or pointed at.
+func _panel(r: Rect2, line: Color, lit := false, back := PANEL_COLOR) -> void:
+	_fill(r, back.lightened(0.12) if lit else back, 10, GOLD if lit else line)
+
+
+func _fill(r: Rect2, col: Color, radius: float, line := Color.TRANSPARENT) -> void:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = col
+	sb.set_corner_radius_all(int(radius))
+	if line.a > 0.0:
+		sb.border_color = line
+		sb.set_border_width_all(2)
+	hud.draw_style_box(sb, r)
 
 
 func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool) -> void:
-	hud.draw_rect(r, Color(col, 0.18 if hover else 0.08))
-	hud.draw_rect(r, Color("ffe066") if hover else Color(col, 0.4), false, 2.0)
+	_panel(r, Color(col, 0.5), hover)
 	_draw_goal_map(goal, r.position + Vector2(12, 12))
 	_text(goal_cards[goal].name, r.position + Vector2(80, 32), 20, Color.WHITE)
 	_text("+%d" % _goal_value(goal), r.position + Vector2(r.size.x - 62, 34), 24, Color("ffe066"))
@@ -2208,11 +2503,17 @@ func _draw_gimmick_icon(type: String, c: Vector2) -> void:
 
 
 func _card_rect(i: int) -> Rect2:
-	return Rect2(16, 290 + i * 88, PANEL_W - 32, 78)
+	return Rect2(COLUMN_X[PLAYER], 254 + i * 88, COLUMN_W, 78)
 
 
-func _text(s: String, p: Vector2, size: int, col: Color) -> void:
-	hud.draw_string(font, p, s, HORIZONTAL_ALIGNMENT_LEFT, -1, maxi(size, 8), col)
+func _text(s: String, p: Vector2, size: int, col: Color, width := -1.0, f: Font = null) -> void:
+	hud.draw_string(f if f != null else font, p, s, HORIZONTAL_ALIGNMENT_LEFT, width, maxi(size, 8), col)
+
+
+## The same, but centered on p.x.
+func _text_mid(s: String, p: Vector2, size: int, col: Color, f: Font = null) -> void:
+	var w := (f if f != null else font).get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
+	_text(s, p - Vector2(w / 2.0, 0), size, col, -1, f)
 
 
 # --- helpers -----------------------------------------------------------------
@@ -2221,7 +2522,7 @@ func _wait(sec: float) -> void:
 	if autoplay and not realtime:
 		await get_tree().process_frame
 	else:
-		await get_tree().create_timer(sec).timeout
+		await get_tree().create_timer(sec, false).timeout  # stands still while the rules are open
 
 
 func _log(s: String) -> void:
@@ -2231,7 +2532,7 @@ func _log(s: String) -> void:
 
 ## Saves a screenshot (with --shots <dir>), so a windowed autoplay run can be checked.
 func _snap(tag: String) -> void:
-	if shot_dir == "" or shot_n >= 40:
+	if shot_dir == "" or (shot_n >= 40 and tag != "over"):
 		return
 	await RenderingServer.frame_post_draw
 	await RenderingServer.frame_post_draw  # the first one can still be the old frame
@@ -2268,6 +2569,8 @@ func _run_mousebot() -> void:
 				var at := _proj(Vector3(randf_range(-2.0, 2.0), 0.0, -8.0))
 				_bot_move(at)
 				_bot_click(at, MOUSE_BUTTON_LEFT)
+				if shots_taken == 0 or shots_taken == 1:
+					await _bot_check_rules()
 				await _wait(randf_range(0.2, 1.2))
 				_bot_click(at, MOUSE_BUTTON_LEFT)
 				await _wait(randf_range(0.1, 1.2))
@@ -2275,6 +2578,22 @@ func _run_mousebot() -> void:
 				_bot_click(at, MOUSE_BUTTON_LEFT)
 			State.GIFT:
 				_bot_click(_proj(_cell_center3(gift_cells.pick_random())), MOUSE_BUTTON_LEFT)
+
+
+## Opens the rules in the middle of a throw: the gauge must stand still, and the click that
+## closes them must not count as a throw click.
+func _bot_check_rules() -> void:
+	_bot_click(RULES_BUTTON.get_center(), MOUSE_BUTTON_LEFT)
+	var step := aim_step
+	var at := gauge_t
+	await _snap("rules")
+	await get_tree().create_timer(0.5).timeout
+	if not rules_open or gauge_t != at:
+		push_error("the rules did not stop the game")
+	_bot_click(Vector2(640, 400), MOUSE_BUTTON_LEFT)
+	if rules_open or get_tree().paused or aim_step != step:
+		push_error("closing the rules went wrong")
+	_log("mousebot: rules checked")
 
 
 func _bot_move(at: Vector2) -> void:

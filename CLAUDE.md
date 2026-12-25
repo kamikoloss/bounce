@@ -60,6 +60,14 @@ There are two versions:
   or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that.
   Card points follow how often the CPU finished each one when picking at random. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
+- Screen (all drawn by code in `_draw_hud`, 1280x720): the owner wants it to feel like a match against someone, with
+  both scores close together. Scoreboard at the top middle (`_draw_scoreboard`: faces, balls left, lead bar), the player's
+  card and choices in the left column, the CPU's card at the right, `message` at the bottom left. The CPU talks in a
+  bubble: `_cpu_say(key)` picks a random line from `CPU_LINES`, and `_mood` sets both faces from it.
+  `_show_banner` announces rounds and turns without holding up the game.
+- Rules text sits behind a button (`_show_rules`, H key), because it got too long for the screen. It pauses the tree; this
+  script keeps running (`PROCESS_MODE_ALWAYS`), so anything new that moves by itself must check `get_tree().paused`.
+  A new rule goes into `_draw_rules`.
 - CPU: picks a target cell (`_cpu_pick_target`), aims straight at it and picks the power from
   `CALIB` (measured distance per power). It always throws at `CPU_TILT` angle, which
   `CALIB` is measured at. Re-measure with `--calib` after changing physics (`--tilt 0..1` for others).
