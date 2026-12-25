@@ -9,9 +9,15 @@ There are two versions:
 - `main.tscn` / `main.gd` + `board_sim.gd`: the original 2D version with a hand-written
   deterministic sim, kept as a reference. Run it with `godot --path . res://main.tscn`.
 
+`SPEC.md` (in Japanese) is the spec of the 3D version as the player sees it: turn flow, scoring, misses, all goal cards
+and gimmicks. Read it first for what the rules are. This file holds how they are built and why the owner wanted them so.
+
 ## Workflow
-- Solo project: commit and push straight to `main`. No feature branches or PRs unless asked.
-- Commit after each change that works; push along with it.
+- Solo project, but never push straight to `main`: make a PR for every change and merge it without waiting for the owner's OK.
+- Commit after each change that works.
+- A change to a rule, a goal card, a gimmick, a control or a number named in `SPEC.md` updates `SPEC.md` in the same PR.
+  Don't repeat rules here. The card pictures in `docs/` are screenshots; replace them when cards change
+  (`docs/.gdignore` keeps Godot from importing them).
 
 ## 3D version (`main3d.gd`)
 - World in meters: x right, y up, z toward the player. Hand at `HAND` (z = +1), grid far away
@@ -55,7 +61,7 @@ There are two versions:
   contact: `_apply_fields`, which skips balls below `FIELD_MIN_Y` so none leaves its cup.
   Ten types; each round offers `CHOICES` (3) random ones. Three float (`AIR_Y`: balloon, ring, magnet) on a pole (`_add_pole`),
   so that the player only picks a floor point; the owner asked for the pole. A new type needs an entry in `GIMMICK_TYPES`,
-  `GIMMICK_NAME`, `GIMMICK_DESC`, `_footprint`, `_make_gimmick` and `_draw_gimmick_icon`.
+  `GIMMICK_NAME`, `GIMMICK_DESC`, `_footprint`, `_make_gimmick` and `_draw_gimmick_icon`, and a row in `SPEC.md`.
   Gimmicks can't go near the hand (`PLACE_MAX`), or a spinner there bats every shot away.
   No part of one may reach over a cell (`_footprint` in `_can_place`); the owner didn't want cups covered.
   Where it can't go, the preview turns red at its full size (`_tint_ghost`); shrinking it confused the owner.
@@ -64,12 +70,11 @@ There are two versions:
 - Miss bonus: the opponent places a ball in one of `GIFT_CHOICES` (3) random empty cells
   (`gift_cells`, highlighted for both sides). The 2D version still offers every empty cell.
 - Goal cards (`SQUARE_GOALS` and `HEX_GOALS`, 20 kinds per stage, 3D only; each side is offered 3 random ones): `State.GOAL` comes before `PLACE`; the side behind picks first.
-  Scored in `_end_round`: own card done = its points, else the opponent steals half if their
-  balls make the shape. Doubled in the last round. These points live in `goal_points`, because
+  Scored in `_end_round`. These points live in `goal_points`, because
   `scores` is recomputed from the board after every shot. The CPU sees cards through
   `_board_value`, so it both aims and places gifts for them. To add a card: an entry in the stage's goals
   plus either an example in `SQUARE_SHAPES` / `HEX_SHAPES` (hex ones in axial coordinates; turned and mirrored copies count, unless in `GOAL_FIXED`)
-  or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that. It shows the zone in green
+  or a zone in `_build_goal_ways` (any n balls inside it), and a row in `SPEC.md`. The small map on the card follows from that. It shows the zone in green
   (`ZONE_COLOR`) and an example with the needed number of balls in yellow; the owner found one color for both unclear.
   The last line of a card says how many balls already count (`_goal_progress` on `board_grid`, the board as of the last scoring),
   and `_draw_goal_balls` rings those balls in gold only while the mouse is over a card (rings all the time were in the way for the owner): the owner found it unclear that balls
@@ -84,7 +89,7 @@ There are two versions:
   `_show_banner` announces rounds and turns without holding up the game.
 - Rules text sits behind a button (`_show_rules`, H key), because it got too long for the screen. It pauses the tree; this
   script keeps running (`PROCESS_MODE_ALWAYS`), so anything new that moves by itself must check `get_tree().paused`.
-  A new rule goes into `_draw_rules`.
+  A new rule goes into `_draw_rules` and `SPEC.md`.
 - CPU: picks a target cell (`_cpu_pick_target`), aims straight at it and picks the power from
   `CALIB` (measured distance per power). It always throws at `CPU_TILT` angle, which
   `CALIB` is measured at. Re-measure with `--calib` after changing physics (`--tilt 0..1` for others).
