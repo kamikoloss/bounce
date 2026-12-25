@@ -1,6 +1,7 @@
 # bounce
 
-Godot 4.8 (GL Compatibility) prototype: a 2-player (you vs CPU) ball-bouncing game on a 5x5 board.
+Godot 4.8 (GL Compatibility) prototype: a 2-player (you vs CPU) ball-bouncing game on a board of
+5x5 squares or 23 hexagons.
 The owner develops solo and talks in Japanese.
 
 There are two versions:
@@ -25,7 +26,13 @@ There are two versions:
   Gimmick kicks are tuned for that gravity.
 - Jolt has no rolling resistance: `_track_balls` slows rolling balls (`ROLL_DECEL`) and their
   spin together. Ball damping is kept low; high damping kills the bounces.
-- Grid: one mesh of 25 cells built in rings (cup floor, cup wall, dish, square edge) in
+- Stages (`STAGES`): `State.STAGE` comes first in every game (also after R). `square` is 5x5; `hex` has its
+  odd columns moved half a cell nearer with one row less (5/4/5/4/5 = 23 cells), because straight rows were too
+  easy to aim at for the owner. Both keep (column, row) cells and `row * COLS + column` arrays, so
+  loop over `board_cells`, never over all `COLS * ROWS`. Everything that depends on the shape is under
+  "board shape" (`_cell_of`, `_cell_center3`, `_cell_corners`, `_find_lines`). Hex lines run three ways, and a
+  BINGO needs a full line of `HEX_BINGO_MIN` (4) or more.
+- Grid: one mesh of cells built in rings (cup floor, cup wall, dish, square edge) in
   `_add_cell`; the same mesh is the trimesh collision. Rebuilt per game (`_paint_grid`) for
   the cell-value colors. Triangles are wound by `_tri` from the wanted normal.
 - Throw: three clicks (`aim_step`): direction by mouse, then two swinging gauges, angle (`MIN_TILT`
@@ -44,12 +51,12 @@ There are two versions:
   Ownership comes from where balls rest (`_occupancy`); balls stay physical between shots.
 - Miss bonus: the opponent places a ball in one of `GIFT_CHOICES` (3) random empty cells
   (`gift_cells`, highlighted for both sides). The 2D version still offers every empty cell.
-- Goal cards (`GOALS`, 20 kinds, 3D only; each side is offered 3 random ones): `State.GOAL` comes before `PLACE`; the side behind picks first.
+- Goal cards (`SQUARE_GOALS` and `HEX_GOALS`, 20 kinds per stage, 3D only; each side is offered 3 random ones): `State.GOAL` comes before `PLACE`; the side behind picks first.
   Scored in `_end_round`: own card done = its points, else the opponent steals half if their
   balls make the shape. Doubled in the last round. These points live in `goal_points`, because
   `scores` is recomputed from the board after every shot. The CPU sees cards through
-  `_board_value`, so it both aims and places gifts for them. To add a card: an entry in `GOALS`
-  plus either an example in `GOAL_SHAPES` (turned and mirrored copies count, unless in `GOAL_FIXED`)
+  `_board_value`, so it both aims and places gifts for them. To add a card: an entry in the stage's goals
+  plus either an example in `SQUARE_SHAPES` / `HEX_SHAPES` (hex ones in axial coordinates; turned and mirrored copies count, unless in `GOAL_FIXED`)
   or a zone in `_build_goal_ways` (any n balls inside it). The small map on the card follows from that.
   Card points follow how often the CPU finished each one when picking at random. Cards tend to widen the leader's gap, so check
   the final score gaps over many autoplay runs after changing their points.
@@ -62,7 +69,7 @@ There are two versions:
   a fixed look-look-decide pattern felt fake to the owner. The owner finds the CPU's strength just right.
 
 ## 2D version (`main.gd`, `board_sim.gd`)
-- `BoardSim`: deterministic physics and scoring, no nodes. `BoardSim.score_team` and the miss
+- `BoardSim`: deterministic physics and scoring, no nodes. `BoardSim.score_lines` and the miss
   constants are also used by the 3D version.
 - The table is drawn in fake perspective (`_proj` / `_unproject`); logic uses flat coordinates.
 
@@ -72,6 +79,7 @@ Godot is not on PATH; it is the Steam build:
 
 - Fast CPU-vs-CPU match (time_scale 6): `godot --headless --path . -- --autoplay` (~10 s).
   With `--fixed-fps 60` before `--path` it runs as fast as the machine can (~2 s).
+- All of these play the square stage; add `--stage hex` for the hex one (also for `--calib` and `--mousebot`).
 - `Engine.time_scale` stretches the physics step too, so the tick rate is raised with it (`FAST`).
 - Human pacing: add `--realtime`.
 - Your side played through real mouse events (goal card, three-click throw, card click, rotate, placement, gift click):

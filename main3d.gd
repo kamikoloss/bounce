@@ -3,15 +3,19 @@ extends Node3D
 ##
 ## Point at a direction, then stop two swinging gauges (angle, power) with well-timed
 ## clicks: the ball is slammed down from up high onto the floor in front, bounces up and
-## hops on lightly like a ping-pong ball toward the 5x5 grid far away.
+## hops on lightly like a ping-pong ball toward the grid far away.
 ## Every cell is a shallow dish with a cup in the middle; balls rattle in and settle.
-## Every horizontal or vertical line of 2+ of your balls scores the sum of its cells;
-## a full row or column is a BINGO (x3). A miss lets the opponent place
+## Every straight line of 2+ of your balls scores the sum of its cells; a full line across
+## the board is a BINGO (x3). A miss lets the opponent place
 ## a free ball in one of GIFT_CHOICES random empty cells.
-## Each round both sides also draft a goal card (GOALS), scored when the round ends.
+## Each round both sides also draft a goal card, scored when the round ends.
+##
+## Two stages (STAGES), picked before each game: "square" is a plain 5x5 grid, "hex" has every
+## other column moved by half a cell, so cells touch six others and lines run three ways.
+## Each stage has its own goal cards.
 ##
 ## Run with `-- --autoplay` to have the CPU play both sides (headless testing);
-## add `--realtime` for normal pacing. `-- --calib` prints how far each power reaches.
+## add `--realtime` for normal pacing, `--stage hex` for the hex stage. `-- --calib` prints how far each power reaches.
 ## `-- --autoplay --realtime --shots <dir>` saves screenshots (needs a window).
 ##
 ## World: meters, x right, y up, z toward the player. The hand is near z = +1,
@@ -19,7 +23,7 @@ extends Node3D
 
 ## WAIT = between steps (showing a result). Only WAIT may move on to the next turn,
 ## so exactly one chain of turns is ever running.
-enum State { GOAL, PLACE, AIM, CPU_THINK, ROLLING, WAIT, GIFT, OVER }
+enum State { STAGE, GOAL, PLACE, AIM, CPU_THINK, ROLLING, WAIT, GIFT, OVER }
 
 const PLAYER := 0
 const CPU := 1
@@ -37,13 +41,15 @@ const ZOOM_RATE := 4.0           # how fast it moves in and out (per second)
 const CELL := 1.0
 const COLS := 5
 const ROWS := 5
-const GRID_X0 := -2.5            # left edge of the grid
+const HEX_PITCH := 0.8660254     # from one hex column to the next: sqrt(3) / 2 of a cell
+const HEX_SIDE := 0.5773503      # center to corner of a hex cell: 1 / sqrt(3) of a cell
 const GRID_Z0 := -11.0           # far edge of the grid (and of the table)
 const GRID_Z1 := GRID_Z0 + ROWS * CELL   # near edge of the grid
 const TABLE_HALF_W := 3.5        # the table is wider than the grid: room for bounces and gimmicks
 const TABLE_NEAR := 1.8          # near edge, behind the hand; the only edge with a rail
 const TABLE_THICK := 0.3
 const RAIL_H := 0.15
+const SIDE_COLOR := Color("1f4a36")   # the plain table beside the grid
 const HAND := Vector3(0.0, 2.4, 1.0)   # up high, so the drop can be seen
 
 # cups: each cell is a shallow dish (DISH_R, DISH_D) with a cup (CUP_R, CUP_D) in its middle
@@ -51,7 +57,7 @@ const CUP_R := 0.25
 const CUP_D := 0.22
 const DISH_R := 0.47
 const DISH_D := 0.07
-const CUP_SEGMENTS := 32
+const CUP_SEGMENTS := {"square": 32, "hex": 36}  # a segment must end at every corner of the cell
 
 # --- physics -----------------------------------------------------------------
 # The table is about 6x a real ping-pong setup, so real gravity makes the ball look slow and
@@ -119,7 +125,7 @@ const MISS_MARK_MSEC := 2500
 # goal cards: each side holds one per round, face up. Reaching your own pays "pts"; if you
 # don't but the opponent's balls do, they steal GOAL_STEAL of it. The last round pays more.
 # "pts" follow how often the CPU finished each card in autoplay (corner 87%, diamond 10%).
-const GOALS := {
+const SQUARE_GOALS := {
 	"far": {"name": "おく狙い", "desc": "奥の 2 段のどこかに 1 つ", "pts": 3},
 	"corner": {"name": "すみっこ", "desc": "四隅のどこかに 1 つ", "pts": 3},
 	"center": {"name": "ど真ん中", "desc": "真ん中のマスに 1 つ", "pts": 5},
@@ -143,7 +149,7 @@ const GOALS := {
 }
 ## Cards that are a shape: one example each. Every turned and mirrored copy that fits on the
 ## board counts, except for the ones in GOAL_FIXED, which count only the way they are.
-const GOAL_SHAPES := {
+const SQUARE_SHAPES := {
 	"keima": [Vector2i(0, 0), Vector2i(1, 2)],
 	"ends": [Vector2i(0, 0), Vector2i(4, 0)],
 	"row": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(2, 0)],
@@ -159,6 +165,50 @@ const GOAL_SHAPES := {
 	"diamond": [Vector2i(1, 0), Vector2i(0, 1), Vector2i(2, 1), Vector2i(1, 2)],
 }
 const GOAL_FIXED := ["row", "col"]
+## The hex stage's own cards.
+const HEX_GOALS := {
+	"corner": {"name": "すみっこ", "desc": "四隅のどこかに 1 つ", "pts": 3},
+	"center": {"name": "ど真ん中", "desc": "真ん中のマスに 1 つ", "pts": 5},
+	"gold": {"name": "おたから", "desc": "数字が 3 のマスに 2 つ", "pts": 6},
+	"rim": {"name": "ふちどり", "desc": "外側のマスに 4 つ", "pts": 4},
+	"valley": {"name": "たにま", "desc": "ずれた列 (2・4 列目) に 3 つ", "pts": 8},
+	"wings": {"name": "りょうよく", "desc": "左端と右端の列に 1 つずつ", "pts": 4},
+	"core": {"name": "なかの輪", "desc": "真ん中を囲む 6 マスに 3 つ", "pts": 8},
+	"ends": {"name": "りょうはし", "desc": "長い列 (4 マス以上) の両端", "pts": 6},
+	"hop": {"name": "はすむかい", "desc": "すき間をまたいだ先と 2 つ", "pts": 5},
+	"line": {"name": "まっすぐ三連", "desc": "縦か斜めに 3 つ続ける", "pts": 7},
+	"four": {"name": "リーチ", "desc": "縦か斜めに 4 つ続ける", "pts": 8},
+	"stones": {"name": "とびいし", "desc": "まっすぐ 1 マスおきで 3 つ", "pts": 9},
+	"triangle": {"name": "さんかく", "desc": "くっつき合う 3 つ", "pts": 6},
+	"bend": {"name": "くの字", "desc": "ゆるく曲がった 3 つ", "pts": 6},
+	"pinwheel": {"name": "かざぐるま", "desc": "1 マスを囲む 1 つおきの 3 つ", "pts": 7},
+	"giant": {"name": "おおさんかく", "desc": "1 マスおきの三角に 3 つ", "pts": 9},
+	"rhombus": {"name": "ひしがた", "desc": "ひし形に 4 つ", "pts": 7},
+	"tripod": {"name": "みつまた", "desc": "真ん中から 3 方向に、計 4 つ", "pts": 7},
+	"wave": {"name": "なみなみ", "desc": "ジグザグに 4 つ", "pts": 7},
+	"petals": {"name": "はなびら", "desc": "1 マスを囲む 6 マスに 4 つ", "pts": 7},
+}
+## The same as SQUARE_SHAPES, but in slanted hex coordinates (see _from_axial): +x is the next
+## column, half a cell nearer; +y is the next cell in the same column, nearer.
+const HEX_SHAPES := {
+	"hop": [Vector2i(0, 0), Vector2i(1, 1)],
+	"line": [Vector2i(0, 0), Vector2i(0, 1), Vector2i(0, 2)],
+	"four": [Vector2i(0, 0), Vector2i(0, 1), Vector2i(0, 2), Vector2i(0, 3)],
+	"stones": [Vector2i(0, 0), Vector2i(0, 2), Vector2i(0, 4)],
+	"triangle": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1)],
+	"bend": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(1, 1)],
+	"pinwheel": [Vector2i(1, 0), Vector2i(-1, 1), Vector2i(0, -1)],
+	"giant": [Vector2i(0, 0), Vector2i(2, 0), Vector2i(0, 2)],
+	"rhombus": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1), Vector2i(1, 1)],
+	"tripod": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(-1, 1), Vector2i(0, -1)],
+	"wave": [Vector2i(0, 0), Vector2i(1, 0), Vector2i(1, 1), Vector2i(2, 1)],
+}
+const HEX_AROUND := [Vector2i(1, 0), Vector2i(0, 1), Vector2i(-1, 1), Vector2i(-1, 0), Vector2i(0, -1), Vector2i(1, -1)]
+const STAGES := {
+	"square": {"name": "四角ステージ", "desc": "縦と横がまっすぐ揃った 5x5", "goals": SQUARE_GOALS, "shapes": SQUARE_SHAPES},
+	"hex": {"name": "六角ステージ", "desc": "列が半マスずつずれた 23 マス", "goals": HEX_GOALS, "shapes": HEX_SHAPES},
+}
+const HEX_BINGO_MIN := 4         # the short lines at the corners of the hex stage are no BINGO
 const GOAL_STEAL := 0.5
 const GOAL_LAST_MULT := 2
 const GOAL_MAX_NEED := 3         # cards that need more new balls than this are not offered
@@ -189,7 +239,11 @@ const CALIB := [
 	[0.05, 7.4], [0.25, 8.1], [0.35, 8.6], [0.5, 9.5], [0.65, 10.3], [0.75, 10.8], [0.85, 11.4],
 ]
 
-var values: Array = []
+var stage := "square"
+var goal_cards: Dictionary = SQUARE_GOALS  # this stage's cards
+var board_cells: Array[Vector2i] = []      # every cell of this stage (column, row), far ones first
+var board_lines := []                      # every straight line of 2+ cells across the board: [[Vector2i]]
+var values: Array = []           # by row * COLS + column, like every grid array; 0 where there is no cell
 var state := State.PLACE
 var game_id := 0                 # bumps on restart so stale coroutines stop
 var round_i := 0
@@ -253,6 +307,7 @@ var team_mats: Array[StandardMaterial3D] = []
 var cell_labels: Array[Label3D] = []
 var grid_mesh_inst: MeshInstance3D
 var grid_body: StaticBody3D
+var grid_base: Node3D                      # the plain table around and under the grid
 
 
 func _ready() -> void:
@@ -277,6 +332,10 @@ func _ready() -> void:
 	font = sf
 	randomize()
 	_build_world()
+	var gi := args.find("--stage")
+	if gi >= 0 and gi + 1 < args.size() and args[gi + 1] in STAGES:
+		stage = args[gi + 1]
+	_set_stage(stage)
 	if calib:
 		_run_calibration()
 		return
@@ -285,6 +344,7 @@ func _ready() -> void:
 		_run_mousebot()
 
 
+## Clears the table and lets the player pick the stage for the next game.
 func new_game() -> void:
 	game_id += 1
 	for b in balls:
@@ -293,11 +353,6 @@ func new_game() -> void:
 	for g in gimmicks:
 		g.node.queue_free()
 	gimmicks.clear()
-	values.clear()
-	for i in COLS * ROWS:
-		values.append([1, 1, 1, 2, 2, 3].pick_random())
-	_paint_grid()
-	_build_goal_ways()
 	scores = [0, 0]
 	goal_points = [0, 0]
 	goals = ["", ""]
@@ -311,7 +366,33 @@ func new_game() -> void:
 	miss_marks.clear()
 	pops.clear()
 	round_i = 0
-	start_round()
+	message = ""
+	_set_ghost("")
+	if autoplay:
+		start_round()
+		return
+	state = State.STAGE
+	message = "遊ぶステージを選ぼう。"
+
+
+## Switches the board to a stage, with fresh cell values and its own goal cards.
+func _set_stage(s: String) -> void:
+	stage = s
+	goal_cards = STAGES[stage].goals
+	board_cells.clear()
+	for k in COLS * ROWS:
+		var c := Vector2i(k % COLS, k / COLS)
+		if _on_board(c):
+			board_cells.append(c)
+	_find_lines()
+	values.clear()
+	values.resize(COLS * ROWS)
+	values.fill(0)
+	for c in board_cells:
+		values[c.y * COLS + c.x] = [1, 1, 1, 2, 2, 3].pick_random()
+	_build_grid_base()
+	_paint_grid()
+	_build_goal_ways()
 
 
 func start_round() -> void:
@@ -348,7 +429,7 @@ func start_round() -> void:
 	state = State.GOAL
 	message = "ラウンド %d：目的の札を 1 枚選ぼう。" % (round_i + 1)
 	if goals[CPU] != "":
-		message += "\nCPU は「%s」を選んだ！" % GOALS[goals[CPU]].name
+		message += "\nCPU は「%s」を選んだ！" % goal_cards[goals[CPU]].name
 
 
 func _start_place() -> void:
@@ -383,7 +464,7 @@ func _end_round() -> void:
 	for t in 2:
 		if goals[t] == "":
 			continue
-		var title: String = GOALS[goals[t]].name
+		var title: String = goal_cards[goals[t]].name
 		var won := _goal_winner(grid, t)
 		if won == -1:
 			notes.append("%sの「%s」は未達成" % [TEAM_NAME[t], title])
@@ -414,48 +495,66 @@ func _end_round() -> void:
 ## Per game, because one card depends on the cell values.
 func _build_goal_ways() -> void:
 	goal_ways.clear()
-	_add_goal_zone("far", 1, func(c: Vector2i): return c.y < 2)  # row 0 is the far edge
 	_add_goal_zone("corner", 1, func(c: Vector2i): return c.x % (COLS - 1) == 0 and c.y % (ROWS - 1) == 0)
 	_add_goal_zone("center", 1, func(c: Vector2i): return c == Vector2i(COLS / 2, ROWS / 2))
 	_add_goal_zone("gold", 2, func(c: Vector2i): return values[c.y * COLS + c.x] == 3)
-	_add_goal_zone("left", 3, func(c: Vector2i): return c.x < 2)
-	_add_goal_zone("right", 3, func(c: Vector2i): return c.x >= COLS - 2)
-	_add_goal_zone("rim", 4, func(c: Vector2i): return c.x % (COLS - 1) == 0 or c.y % (ROWS - 1) == 0)
-	for goal in GOAL_SHAPES:
-		goal_ways[goal] = _shape_ways(GOAL_SHAPES[goal], goal in GOAL_FIXED)
+	# the last row of a column is one shorter in the moved columns of the hex stage
+	_add_goal_zone("rim", 4, func(c: Vector2i): return c.x % (COLS - 1) == 0 or c.y == 0 or not _on_board(c + Vector2i(0, 1)))
+	if stage == "hex":
+		_add_goal_zone("valley", 3, func(c: Vector2i): return c.x % 2 == 1)
+		goal_ways["core"] = [{"cells": _hex_around(Vector2i(COLS / 2, ROWS / 2)), "n": 3}]
+		goal_ways["petals"] = []
+		for c in board_cells:
+			var ring := _hex_around(c)
+			if ring.size() == HEX_AROUND.size():
+				goal_ways["petals"].append({"cells": ring, "n": 4})
+		goal_ways["wings"] = []
+		for y in ROWS:
+			for y2 in ROWS:
+				goal_ways["wings"].append({"cells": [Vector2i(0, y), Vector2i(COLS - 1, y2)], "n": 2})
+		goal_ways["ends"] = []
+		for line in board_lines:
+			if line.size() >= HEX_BINGO_MIN:
+				goal_ways["ends"].append({"cells": [line[0], line[-1]], "n": 2})
+	else:
+		_add_goal_zone("far", 1, func(c: Vector2i): return c.y < 2)  # row 0 is the far edge
+		_add_goal_zone("left", 3, func(c: Vector2i): return c.x < 2)
+		_add_goal_zone("right", 3, func(c: Vector2i): return c.x >= COLS - 2)
+	var shapes: Dictionary = STAGES[stage].shapes
+	for goal in shapes:
+		goal_ways[goal] = _shape_ways(shapes[goal], goal in GOAL_FIXED)
 
 
 ## A card done with any n balls inside a zone.
 func _add_goal_zone(goal: String, n: int, inside: Callable) -> void:
-	var cells := []
-	for k in COLS * ROWS:
-		var c := Vector2i(k % COLS, k / COLS)
-		if inside.call(c):
-			cells.append(c)
-	goal_ways[goal] = [{"cells": cells, "n": n}]
+	goal_ways[goal] = [{"cells": board_cells.filter(inside), "n": n}]
 
 
 ## Every place on the board where a shape fits, turned and mirrored too unless fixed.
 func _shape_ways(shape: Array, fixed: bool) -> Array:
 	var ways := []
 	var seen := {}
-	for turn in (1 if fixed else 8):
+	var hex := stage == "hex"
+	var turns := 6 if hex else 4
+	for turn in (1 if fixed else turns * 2):
 		var turned := []
 		for c: Vector2i in shape:
-			if turn >= 4:
-				c.x = -c.x
-			for k in turn % 4:
-				c = Vector2i(-c.y, c.x)
+			if turn >= turns:
+				c = Vector2i(c.y, c.x) if hex else Vector2i(-c.x, c.y)
+			for k in turn % turns:
+				c = Vector2i(-c.y, c.x + c.y) if hex else Vector2i(-c.y, c.x)
 			turned.append(c)
-		for y in range(-ROWS, ROWS * 2):
-			for x in range(-COLS, COLS * 2):
-				var cells := turned.map(func(c: Vector2i): return c + Vector2i(x, y))
-				if not cells.all(func(c: Vector2i): return Rect2i(0, 0, COLS, ROWS).has_point(c)):
-					continue
-				cells.sort()
-				if not seen.has(cells):
-					seen[cells] = true
-					ways.append({"cells": cells, "n": cells.size()})
+		for at in board_cells:  # where the shape's first cell goes
+			var cells := []
+			for c: Vector2i in turned:
+				c -= turned[0]
+				cells.append(_from_axial(_to_axial(at) + c) if hex else at + c)
+			if not cells.all(_on_board):
+				continue
+			cells.sort()
+			if not seen.has(cells):
+				seen[cells] = true
+				ways.append({"cells": cells, "n": cells.size()})
 	return ways
 
 
@@ -485,7 +584,7 @@ func _goal_winner(grid: Array, t: int) -> int:
 
 
 func _goal_value(goal: String) -> int:
-	return GOALS[goal].pts * (GOAL_LAST_MULT if round_i == ROUNDS - 1 else 1)
+	return goal_cards[goal].pts * (GOAL_LAST_MULT if round_i == ROUNDS - 1 else 1)
 
 
 func _goal_points_for(t: int, winner: int) -> int:
@@ -498,7 +597,7 @@ func _goal_points_for(t: int, winner: int) -> int:
 func _goal_options(t: int) -> Array:
 	var grid: Array = _occupancy().grid
 	var out := []
-	for g in GOALS:
+	for g in goal_cards:
 		var need := _goal_need(g, grid, t)
 		if g != goals[1 - t] and need > 0 and need <= GOAL_MAX_NEED and _goal_need(g, grid, 1 - t) > 0:
 			out.append(g)
@@ -510,7 +609,7 @@ func _cpu_pick_goal(t: int) -> void:
 	var grid: Array = _occupancy().grid
 	var best := 0.0
 	for g in _goal_options(t):
-		var val: float = GOALS[g].pts * pow(0.5, _goal_need(g, grid, t)) + randf()
+		var val: float = goal_cards[g].pts * pow(0.5, _goal_need(g, grid, t)) + randf()
 		if val > best:
 			best = val
 			goals[t] = g
@@ -740,7 +839,7 @@ func _update_scores() -> void:
 
 func _score_grid(grid: Array) -> void:
 	for t in 2:
-		var r := BoardSim.score_team(grid, values, COLS, ROWS, t)
+		var r := _score_lines(grid, t)
 		scores[t] = r.total + goal_points[t]
 		lines[t] = r.lines
 
@@ -788,17 +887,14 @@ func _occupancy() -> Dictionary:
 func _empty_cells() -> Array[Vector2i]:
 	var grid: Array = _occupancy().grid
 	var out: Array[Vector2i] = []
-	for k in grid.size():
-		if grid[k] == -1:
-			out.append(Vector2i(k % COLS, k / COLS))
+	for c in board_cells:
+		if grid[c.y * COLS + c.x] == -1:
+			out.append(c)
 	return out
 
 
-func _cell_of(p: Vector3) -> Vector2i:
-	var l := Vector2(p.x - GRID_X0, p.z - GRID_Z0) / CELL
-	if l.x < 0.0 or l.y < 0.0 or l.x >= COLS or l.y >= ROWS:
-		return Vector2i(-1, -1)
-	return Vector2i(int(l.x), int(l.y))
+func _score_lines(grid: Array, t: int) -> Dictionary:
+	return BoardSim.score_lines(grid, values, COLS, board_lines, t, HEX_BINGO_MIN if stage == "hex" else 2)
 
 
 ## The cup a ball is sitting down in, if any.
@@ -812,8 +908,93 @@ func _cup_of(p: Vector3) -> Vector2i:
 	return c
 
 
+# --- board shape -------------------------------------------------------------
+# Cells are (column, row) on both stages, row 0 at the far edge. On the hex stage the odd columns
+# sit half a cell nearer and have one row less, so the board keeps a straight far and near edge.
+
+func _on_board(c: Vector2i) -> bool:
+	return c.x >= 0 and c.x < COLS and c.y >= 0 and c.y < ROWS - _hex_shift(c.x)
+
+
+## 1 for a column that is moved by half a cell, else 0.
+func _hex_shift(x: int) -> int:
+	return posmod(x, 2) if stage == "hex" else 0
+
+
 func _cell_center3(c: Vector2i) -> Vector3:
-	return Vector3(GRID_X0 + (c.x + 0.5) * CELL, 0.0, GRID_Z0 + (c.y + 0.5) * CELL)
+	var pitch := HEX_PITCH * CELL if stage == "hex" else CELL
+	return Vector3((c.x - (COLS - 1) * 0.5) * pitch, 0.0, GRID_Z0 + (c.y + 0.5 + _hex_shift(c.x) * 0.5) * CELL)
+
+
+## The cell under a point, or (-1, -1).
+func _cell_of(p: Vector3) -> Vector2i:
+	if stage != "hex":
+		var l := Vector2(p.x + COLS * CELL * 0.5, p.z - GRID_Z0) / CELL
+		var c := Vector2i(floori(l.x), floori(l.y))
+		return c if _on_board(c) else Vector2i(-1, -1)
+	# hex cells: the nearest center, which is in one of the two columns around the point
+	var left := floori(p.x / (HEX_PITCH * CELL) + (COLS - 1) * 0.5)
+	var best := Vector2i(-1, -1)
+	var best_d := INF
+	for x in [left, left + 1]:
+		var c := Vector2i(x, roundi((p.z - GRID_Z0) / CELL - 0.5 - _hex_shift(x) * 0.5))
+		var at := _cell_center3(c)
+		var d := Vector2(p.x - at.x, p.z - at.z).length_squared()
+		if d < best_d:
+			best_d = d
+			best = c
+	return best if _on_board(best) else Vector2i(-1, -1)
+
+
+## The corners of a cell around its center on the floor (x, z), scaled by k.
+func _cell_corners(k := 1.0) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	if stage == "hex":
+		for i in 6:
+			pts.append(Vector2.from_angle(TAU * i / 6.0) * HEX_SIDE * CELL * k)
+	else:
+		for q in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
+			pts.append(q * CELL * 0.5 * k)
+	return pts
+
+
+## Half the width of the whole grid.
+func _grid_half_w() -> float:
+	return ((COLS - 1) * 0.5 * HEX_PITCH + HEX_SIDE if stage == "hex" else COLS * 0.5) * CELL
+
+
+## Slanted hex coordinates, where a step in any of the six directions is the same everywhere
+## (HEX_AROUND), unlike in (column, row).
+func _to_axial(c: Vector2i) -> Vector2i:
+	return Vector2i(c.x, c.y - (c.x - posmod(c.x, 2)) / 2)
+
+
+func _from_axial(a: Vector2i) -> Vector2i:
+	return Vector2i(a.x, a.y + (a.x - posmod(a.x, 2)) / 2)
+
+
+## The cells touching a hex cell, as far as they are on the board.
+func _hex_around(c: Vector2i) -> Array:
+	return HEX_AROUND.map(func(d: Vector2i): return _from_axial(_to_axial(c) + d)).filter(_on_board)
+
+
+## Fills board_lines: rows and columns, or columns and both slants on the hex stage.
+func _find_lines() -> void:
+	board_lines.clear()
+	var hex := stage == "hex"
+	for d: Vector2i in ([Vector2i(0, 1), Vector2i(1, 0), Vector2i(1, -1)] if hex else [Vector2i(1, 0), Vector2i(0, 1)]):
+		var step := func(c: Vector2i, by: Vector2i) -> Vector2i:
+			return _from_axial(_to_axial(c) + by) if hex else c + by
+		for start in board_cells:
+			if _on_board(step.call(start, -d)):
+				continue  # not where the line begins
+			var line := []
+			var c := start
+			while _on_board(c):
+				line.append(c)
+				c = step.call(c, d)
+			if line.size() >= 2:
+				board_lines.append(line)
 
 
 # --- CPU ---------------------------------------------------------------------
@@ -969,8 +1150,8 @@ func _power_for_distance(d: float) -> float:
 ## Score lead plus a little credit for owning valuable cells (future lines) and for the
 ## goal cards: full points if done (or stolen), a part of them for getting closer.
 func _board_value(grid: Array, t: int) -> float:
-	var val := float(BoardSim.score_team(grid, values, COLS, ROWS, t).total)
-	val -= BoardSim.score_team(grid, values, COLS, ROWS, 1 - t).total
+	var val := float(_score_lines(grid, t).total)
+	val -= _score_lines(grid, 1 - t).total
 	for k in grid.size():
 		if grid[k] == t:
 			val += values[k] * 0.3
@@ -1094,6 +1275,14 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	var mb := event as InputEventMouseButton
 	match state:
+		State.STAGE:
+			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+				for i in STAGES.size():
+					if _card_rect(i).has_point(mouse):
+						_set_stage(STAGES.keys()[i])
+						_log("stage: %s" % stage)
+						start_round()
+						return
 		State.GOAL:
 			if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
 				for i in goal_choices.size():
@@ -1270,19 +1459,7 @@ func _build_world() -> void:
 
 	# the floor between the hand and the grid: lively
 	var field_len := TABLE_NEAR - GRID_Z1
-	_add_slab(Vector3(0.0, -TABLE_THICK * 0.5, GRID_Z1 + field_len * 0.5), Vector3(TABLE_HALF_W * 2.0, TABLE_THICK, field_len), Color("24563f"), FIELD_BOUNCE, FIELD_FRICTION, true)
-	# strips beside the grid: dull like the grid, but no cells (stopping there is "short")
-	var side_w := TABLE_HALF_W - (-GRID_X0)
-	for s in [-1.0, 1.0]:
-		_add_slab(Vector3(s * (TABLE_HALF_W - side_w * 0.5), -TABLE_THICK * 0.5, GRID_Z0 + ROWS * CELL * 0.5), Vector3(side_w, TABLE_THICK, ROWS * CELL), Color("1f4a36"), GRID_BOUNCE, GRID_FRICTION, false)
-	# under the grid (looks only; the grid surface has its own collision)
-	var under := MeshInstance3D.new()
-	var ub := BoxMesh.new()
-	ub.size = Vector3(COLS * CELL, TABLE_THICK, ROWS * CELL)
-	under.mesh = ub
-	under.material_override = _mat(Color("173f2d"))
-	under.position = Vector3(GRID_X0 + COLS * CELL * 0.5, -CUP_D - 0.01 - TABLE_THICK * 0.5, GRID_Z0 + ROWS * CELL * 0.5)
-	add_child(under)
+	_add_slab(self, Vector3(0.0, -TABLE_THICK * 0.5, GRID_Z1 + field_len * 0.5), Vector3(TABLE_HALF_W * 2.0, TABLE_THICK, field_len), Color("24563f"), FIELD_BOUNCE, FIELD_FRICTION, true)
 	# the only rail, along the near edge behind the hand
 	var rail := StaticBody3D.new()
 	var rcs := CollisionShape3D.new()
@@ -1339,7 +1516,7 @@ func _build_world() -> void:
 	layer.add_child(hud)
 
 
-func _add_slab(center: Vector3, size: Vector3, col: Color, bounce: float, friction: float, is_floor: bool) -> void:
+func _add_slab(parent: Node3D, center: Vector3, size: Vector3, col: Color, bounce: float, friction: float, is_floor: bool) -> void:
 	var body := StaticBody3D.new()
 	var cs := CollisionShape3D.new()
 	var box := BoxShape3D.new()
@@ -1359,10 +1536,31 @@ func _add_slab(center: Vector3, size: Vector3, col: Color, bounce: float, fricti
 	if is_floor:
 		body.set_meta("floor", true)
 	body.position = center
-	add_child(body)
+	parent.add_child(body)
 
 
-## The 5x5 grid: one mesh of dishes with cups, used for both drawing and collision.
+## The table beside and under the grid; the two stages differ a little in width.
+func _build_grid_base() -> void:
+	if grid_base != null:
+		grid_base.queue_free()
+	grid_base = Node3D.new()
+	add_child(grid_base)
+	var half := _grid_half_w()
+	# strips beside the grid: dull like the grid, but no cells (stopping there is "short")
+	var side_w := TABLE_HALF_W - half
+	for s in [-1.0, 1.0]:
+		_add_slab(grid_base, Vector3(s * (TABLE_HALF_W - side_w * 0.5), -TABLE_THICK * 0.5, GRID_Z0 + ROWS * CELL * 0.5), Vector3(side_w, TABLE_THICK, ROWS * CELL), SIDE_COLOR, GRID_BOUNCE, GRID_FRICTION, false)
+	# under the grid (looks only; the grid surface has its own collision)
+	var under := MeshInstance3D.new()
+	var ub := BoxMesh.new()
+	ub.size = Vector3(half * 2.0, TABLE_THICK, ROWS * CELL)
+	under.mesh = ub
+	under.material_override = _mat(Color("173f2d"))
+	under.position = Vector3(0.0, -CUP_D - 0.01 - TABLE_THICK * 0.5, GRID_Z0 + ROWS * CELL * 0.5)
+	grid_base.add_child(under)
+
+
+## The grid: one mesh of dishes with cups, used for both drawing and collision.
 func _build_grid() -> void:
 	grid_body = StaticBody3D.new()
 	var pm := PhysicsMaterial.new()
@@ -1376,30 +1574,35 @@ func _build_grid() -> void:
 	m.roughness = 0.8
 	grid_mesh_inst.material_override = m
 	grid_body.add_child(grid_mesh_inst)
-	for y in ROWS:
-		for x in COLS:
-			var l := Label3D.new()
-			l.font = font
-			l.font_size = 96
-			l.pixel_size = 0.005
-			l.modulate = Color(0, 0, 0, 0.6)
-			l.outline_size = 0
-			l.rotation_degrees = Vector3(-90, 0, 0)
-			l.position = Vector3(GRID_X0 + x * CELL + 0.17, 0.003, GRID_Z0 + y * CELL + 0.17)
-			add_child(l)
-			cell_labels.append(l)
+	for k in COLS * ROWS:
+		var l := Label3D.new()
+		l.font = font
+		l.font_size = 96
+		l.pixel_size = 0.005
+		l.modulate = Color(0, 0, 0, 0.6)
+		l.outline_size = 0
+		l.rotation_degrees = Vector3(-90, 0, 0)
+		add_child(l)
+		cell_labels.append(l)
 
 
 ## (Re)build the grid mesh with each cell colored by its value. Collision follows the mesh.
 func _paint_grid() -> void:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for y in ROWS:
-		for x in COLS:
-			var v: int = values[y * COLS + x]
-			var col := Color("357a59").lerp(Color("e8c15a"), (v - 1) * 0.35)
-			_add_cell(st, _cell_center3(Vector2i(x, y)), col)
-			cell_labels[y * COLS + x].text = str(v)
+	for l in cell_labels:
+		l.visible = false
+	for c in board_cells:
+		var k := c.y * COLS + c.x
+		var v: int = values[k]
+		var col := Color("357a59").lerp(Color("e8c15a"), (v - 1) * 0.35)
+		_add_cell(st, _cell_center3(c), col)
+		var l := cell_labels[k]
+		l.text = str(v)
+		l.position = _cell_center3(c) + (Vector3(-0.24, 0.003, -0.37) if stage == "hex" else Vector3(-0.33, 0.003, -0.33))
+		l.visible = true
+	if stage == "hex":
+		_add_hex_filler(st)
 	var mesh := st.commit()
 	grid_mesh_inst.mesh = mesh
 	for c in grid_body.get_children():
@@ -1412,6 +1615,23 @@ func _paint_grid() -> void:
 	grid_body.add_child(cs)
 
 
+## The flat bits between the hex cells and the straight edges of the grid: every hex just
+## outside the board, cut off at those edges. Dull like the side strips, and no cell.
+func _add_hex_filler(st: SurfaceTool) -> void:
+	var w := _grid_half_w()
+	var edge := PackedVector2Array([Vector2(-w, GRID_Z0), Vector2(w, GRID_Z0), Vector2(w, GRID_Z1), Vector2(-w, GRID_Z1)])
+	for x in range(-1, COLS + 1):
+		for y in range(-1, ROWS + 1):
+			if _on_board(Vector2i(x, y)):
+				continue
+			var at := _cell_center3(Vector2i(x, y))
+			var hex := Transform2D(0.0, Vector2(at.x, at.z)) * _cell_corners()
+			for part in Geometry2D.intersect_polygons(hex, edge):
+				for i in range(1, part.size() - 1):
+					var p := [part[0], part[i], part[i + 1]].map(func(q: Vector2): return Vector3(q.x, 0.0, q.y))
+					_tri(st, p, [Vector3.UP, Vector3.UP, Vector3.UP], [SIDE_COLOR, SIDE_COLOR, SIDE_COLOR])
+
+
 func _dish_h(r: float) -> float:
 	if r >= DISH_R:
 		return 0.0
@@ -1420,7 +1640,7 @@ func _dish_h(r: float) -> float:
 
 
 ## One cell, built in rings around its center: cup floor, cup wall, dish, then out to
-## the square edge of the cell.
+## the edge of the cell (a square or a hexagon).
 func _add_cell(st: SurfaceTool, c: Vector3, col: Color) -> void:
 	var cup_col := col.darkened(0.55)
 	var top := _dish_h(CUP_R)
@@ -1436,10 +1656,11 @@ func _add_cell(st: SurfaceTool, c: Vector3, col: Color) -> void:
 	for k in range(1, 5):
 		var r := CUP_R + (DISH_R - CUP_R) * k / 4.0
 		rings.append([r, _dish_h(r), 0, col])
-	rings.append([-1.0, 0.0, 0, col])  # -1 = the square edge of the cell
-	for i in CUP_SEGMENTS:
-		var a0 := TAU * i / CUP_SEGMENTS
-		var a1 := TAU * (i + 1) / CUP_SEGMENTS
+	rings.append([-1.0, 0.0, 0, col])  # -1 = the edge of the cell
+	var segments: int = CUP_SEGMENTS[stage]
+	for i in segments:
+		var a0 := TAU * i / segments
+		var a1 := TAU * (i + 1) / segments
 		for j in range(rings.size() - 1):
 			var ra: Array = rings[j]
 			var rb: Array = rings[j + 1]
@@ -1466,7 +1687,11 @@ func _ring_pt(c: Vector3, ring: Array, a: float) -> Vector3:
 	var dir := Vector3(cos(a), 0.0, sin(a))
 	var r: float = ring[0]
 	if r < 0.0:
-		r = 0.5 * CELL / maxf(absf(dir.x), absf(dir.z))
+		if stage == "hex":
+			# how far the direction points toward the nearest of the six flat sides
+			r = 0.5 * CELL / maxf(absf(dir.z), HEX_PITCH * absf(dir.x) + 0.5 * absf(dir.z))
+		else:
+			r = 0.5 * CELL / maxf(absf(dir.x), absf(dir.z))
 	return c + dir * r + Vector3(0.0, ring[1], 0.0)
 
 
@@ -1638,6 +1863,12 @@ func _process(delta: float) -> void:
 	if state == State.PLACE:
 		mouse = get_viewport().get_mouse_position()
 		mouse_w = _floor_point(mouse)
+	if state == State.STAGE:
+		# pointing at a stage shows it on the table
+		mouse = get_viewport().get_mouse_position()
+		for i in STAGES.size():
+			if _card_rect(i).has_point(mouse) and STAGES.keys()[i] != stage:
+				_set_stage(STAGES.keys()[i])
 	hud.queue_redraw()
 
 
@@ -1669,11 +1900,12 @@ func _draw_hud() -> void:
 		var pulse := 0.25 + 0.15 * sin(Time.get_ticks_msec() / 150.0)
 		for c in gift_cells:
 			var cc := _cell_center3(c) + Vector3(0, 0.01, 0)
-			var h := CELL * 0.45
-			var quad := PackedVector2Array([_proj(cc + Vector3(-h, 0, -h)), _proj(cc + Vector3(h, 0, -h)), _proj(cc + Vector3(h, 0, h)), _proj(cc + Vector3(-h, 0, h))])
-			hud.draw_colored_polygon(quad, Color(1, 1, 0.6, pulse))
-			quad.append(quad[0])
-			hud.draw_polyline(quad, Color(1, 1, 1, 0.6 + pulse), 3.0)  # an outline, so it also stands out on yellow cells
+			var outline := PackedVector2Array()
+			for q in _cell_corners(0.9):
+				outline.append(_proj(cc + Vector3(q.x, 0, q.y)))
+			hud.draw_colored_polygon(outline, Color(1, 1, 0.6, pulse))
+			outline.append(outline[0])
+			hud.draw_polyline(outline, Color(1, 1, 1, 0.6 + pulse), 3.0)  # an outline, so it also stands out on yellow cells
 	if aim_v != Vector3.ZERO and (state == State.AIM or state == State.CPU_THINK):
 		_draw_aim()
 	_draw_pops()
@@ -1833,7 +2065,18 @@ func _draw_panels() -> void:
 	_draw_team_box(PLAYER, Rect2(16, 110, PANEL_W - 32, 130))
 	_draw_team_box(CPU, Rect2(1280 - PANEL_W + 16, 110, PANEL_W - 32, 130))
 
-	if state == State.PLACE:
+	if state == State.STAGE:
+		_text("ステージを選ぶ", Vector2(30, 272), 20, Color.WHITE)
+		for i in STAGES.size():
+			var s: String = STAGES.keys()[i]
+			var r := _card_rect(i)
+			var on := s == stage
+			hud.draw_rect(r, Color(1, 1, 1, 0.16 if on else 0.06))
+			hud.draw_rect(r, Color("ffe066") if on else Color(1, 1, 1, 0.3), false, 2.0)
+			_draw_stage_icon(s, r.position + Vector2(39, r.size.y / 2.0))
+			_text(STAGES[s].name, r.position + Vector2(80, 32), 20, Color.WHITE)
+			_text(STAGES[s].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
+	elif state == State.PLACE:
 		_text("ギミックを選ぶ", Vector2(30, 272), 20, Color.WHITE)
 		for i in choices.size():
 			var r := _card_rect(i)
@@ -1859,17 +2102,20 @@ func _draw_panels() -> void:
 	var msg_y := 580.0 if state == State.PLACE or state == State.GOAL else 495.0
 	hud.draw_multiline_string(font, Vector2(24, msg_y), message, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 40, 17, -1, Color.WHITE)
 
+	var line_rule := "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n"
+	if stage == "hex":
+		line_rule = "・自分のボールが縦か斜めに 2 つ以上並ぶと、そのマスの数字の合計が得点\n・4 マス以上の列がぜんぶ揃うと BINGO！ 得点 x%d\n"
+	line_rule = line_rule % BoardSim.BINGO_MULT
 	var rules := "ルール\n" \
 		+ "・向き、角度、強さの順にクリックで決めて、ボールを手前の床に叩きつける。跳ね返ったボールがポンポン跳ねながら奥のマスへ飛んでいく\n" \
 		+ "・マスはお皿になっていて、真ん中のカップに入ると収まる。床で 1 回も跳ねずに入ったら「ノーバウンド」で無効\n" \
 		+ "・台の奥と左右の縁から落ちたら場外。マスに届かないと「とどかず」、もうボールがあるマスに入ると「かぶり」\n" \
-		+ "・自分のボールが縦か横に 2 つ以上並ぶと、そのマスの数字の合計が得点\n" \
-		+ "・1 列ぜんぶ揃うと BINGO！ 得点 x%d\n" % BoardSim.BINGO_MULT \
+		+ line_rule \
 		+ "・はずれたボールは消えて、相手がランダムに光る空きマス %d つから 1 つ選んでボールを置ける\n" % GIFT_CHOICES \
-		+ "・毎ラウンド、%d 種類の札からランダムに出る 3 枚のうち、目的の札を 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % [GOALS.size(), GOAL_LAST_MULT] \
+		+ "・毎ラウンド、%d 種類の札からランダムに出る 3 枚のうち、目的の札を 1 枚選ぶ（負けている側が先）。形の札は回しても裏返しても OK。ラウンドの終わりに達成していれば札の点。未達成で相手がその形を作っていたら、相手が半分を横取り。最終ラウンドは %d 倍\n" % [goal_cards.size(), GOAL_LAST_MULT] \
 		+ "・毎ラウンド、お互いギミックを 1 つずつ置く（床でもマスの上でも OK）\n" \
-		+ "・R キーでやり直し / F1 でバウンド目安（デバッグ）"
-	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 13, -1, Color(1, 1, 1, 0.75))
+		+ "・R キーでやり直し・ステージ選び / F1 でバウンド目安（デバッグ）"
+	hud.draw_multiline_string(font, Vector2(1280 - PANEL_W + 18, 270), rules, HORIZONTAL_ALIGNMENT_LEFT, PANEL_W - 34, 12, -1, Color(1, 1, 1, 0.75))
 
 
 func _draw_team_box(t: int, r: Rect2) -> void:
@@ -1884,30 +2130,57 @@ func _draw_team_box(t: int, r: Rect2) -> void:
 
 
 	if goals[t] != "" and state != State.OVER:
-		_text("札：%s +%d" % [GOALS[goals[t]].name, _goal_value(goals[t])], r.position + Vector2(130, 34), 15, Color("ffe066"))
+		_text("札：%s +%d" % [goal_cards[goals[t]].name, _goal_value(goals[t])], r.position + Vector2(130, 34), 15, Color("ffe066"))
 
 
 func _draw_goal_card(goal: String, r: Rect2, col: Color, hover: bool) -> void:
 	hud.draw_rect(r, Color(col, 0.18 if hover else 0.08))
 	hud.draw_rect(r, Color("ffe066") if hover else Color(col, 0.4), false, 2.0)
 	_draw_goal_map(goal, r.position + Vector2(12, 12))
-	_text(GOALS[goal].name, r.position + Vector2(80, 32), 20, Color.WHITE)
+	_text(goal_cards[goal].name, r.position + Vector2(80, 32), 20, Color.WHITE)
 	_text("+%d" % _goal_value(goal), r.position + Vector2(r.size.x - 62, 34), 24, Color("ffe066"))
-	_text(GOALS[goal].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
+	_text(goal_cards[goal].desc, r.position + Vector2(80, 58), 14, Color(1, 1, 1, 0.75))
 
 
 ## The board in small (far edge up), with the card's zone lit up or an example of its shape.
 func _draw_goal_map(goal: String, at: Vector2) -> void:
-	var cells: Array = goal_ways[goal][0].cells
-	if goal in GOAL_SHAPES:
-		var size := Vector2i.ZERO
-		for c in GOAL_SHAPES[goal]:
-			size = size.max(c + Vector2i.ONE)
-		cells = GOAL_SHAPES[goal].map(func(c: Vector2i): return c + (Vector2i(COLS, ROWS) - size) / 2)
-	for k in COLS * ROWS:
-		var c := Vector2i(k % COLS, k / COLS)
-		var on: bool = c in cells
-		hud.draw_rect(Rect2(at + Vector2(c) * 11.0, Vector2(10, 10)), Color("ffe066") if on else Color(1, 1, 1, 0.13))
+	# of all the ways to do it, the one nearest to the middle of the board
+	var cells := []
+	var best := INF
+	for way in goal_ways[goal]:
+		if way.cells.is_empty():
+			continue
+		var box := Rect2(_map_pos(way.cells[0]), Vector2.ZERO)
+		for c in way.cells:
+			box = box.expand(_map_pos(c))
+		var d := box.get_center().length()
+		if d < best - 0.001:
+			best = d
+			cells = way.cells
+	if goal == "wings":  # one ball in each of two whole columns: light up both
+		cells = board_cells.filter(func(c: Vector2i): return c.x % (COLS - 1) == 0)
+	for c in board_cells:
+		var col := Color("ffe066") if c in cells else Color(1, 1, 1, 0.13)
+		var mid := at + Vector2(27, 27) + _map_pos(c) * 11.0
+		hud.draw_colored_polygon(Transform2D(0.0, mid) * _cell_corners(10.0), col)
+
+
+## A cell's place on the small map: cells from the middle of the board.
+func _map_pos(c: Vector2i) -> Vector2:
+	var p := _cell_center3(c)
+	return Vector2(p.x, p.z - (GRID_Z0 + GRID_Z1) * 0.5) / CELL
+
+
+func _draw_stage_icon(s: String, at: Vector2) -> void:
+	if s == "hex":
+		for d in [Vector2.ZERO, Vector2(0, -1), Vector2(0, 1), Vector2(HEX_PITCH, 0.5), Vector2(HEX_PITCH, -0.5), Vector2(-HEX_PITCH, 0.5), Vector2(-HEX_PITCH, -0.5)]:
+			var pts := PackedVector2Array()
+			for i in 6:
+				pts.append(at + d * 19.0 + Vector2.from_angle(TAU * i / 6.0) * 10.0)
+			hud.draw_colored_polygon(pts, Color("7fd0a0"))
+	else:
+		for k in 9:
+			hud.draw_rect(Rect2(at + Vector2(k % 3 - 1, k / 3 - 1) * 19.0 - Vector2(8.5, 8.5), Vector2(17, 17)), Color("7fd0a0"))
 
 
 func _draw_gimmick_icon(type: String, c: Vector2) -> void:
@@ -1969,10 +2242,16 @@ func _snap(tag: String) -> void:
 
 ## --mousebot: plays the human side through real input events, like a mouse would.
 func _run_mousebot() -> void:
+	var bot_stage := stage  # from --stage
 	while state != State.OVER:
 		await _wait(0.3)
 		_log("mousebot: %s" % State.keys()[state])
 		match state:
+			State.STAGE:
+				_bot_move(_card_rect(STAGES.keys().find(bot_stage)).get_center())
+				await _wait(0.3)
+				await _snap("stage_pick")
+				_bot_click(_card_rect(STAGES.keys().find(bot_stage)).get_center(), MOUSE_BUTTON_LEFT)
 			State.GOAL:
 				await _snap("goal_pick")  # before the click closes the cards
 				_bot_click(_card_rect(goal_choices.size() - 1).get_center(), MOUSE_BUTTON_LEFT)
@@ -1986,19 +2265,24 @@ func _run_mousebot() -> void:
 						break
 			State.AIM:
 				# point somewhere, then click three times: direction, power, height
-				var m := InputEventMouseMotion.new()
-				m.position = _proj(Vector3(randf_range(-2.0, 2.0), 0.0, -8.0))
-				m.global_position = m.position
-				get_viewport().push_input(m, true)
-				Input.warp_mouse(m.position)
-				_bot_click(m.position, MOUSE_BUTTON_LEFT)
+				var at := _proj(Vector3(randf_range(-2.0, 2.0), 0.0, -8.0))
+				_bot_move(at)
+				_bot_click(at, MOUSE_BUTTON_LEFT)
 				await _wait(randf_range(0.2, 1.2))
-				_bot_click(m.position, MOUSE_BUTTON_LEFT)
+				_bot_click(at, MOUSE_BUTTON_LEFT)
 				await _wait(randf_range(0.1, 1.2))
 				await _snap("player_aim")
-				_bot_click(m.position, MOUSE_BUTTON_LEFT)
+				_bot_click(at, MOUSE_BUTTON_LEFT)
 			State.GIFT:
 				_bot_click(_proj(_cell_center3(gift_cells.pick_random())), MOUSE_BUTTON_LEFT)
+
+
+func _bot_move(at: Vector2) -> void:
+	var m := InputEventMouseMotion.new()
+	m.position = at
+	m.global_position = at
+	get_viewport().push_input(m, true)
+	Input.warp_mouse(at)
 
 
 func _bot_button(at: Vector2, pressed: bool, button := MOUSE_BUTTON_LEFT) -> void:
@@ -2018,10 +2302,6 @@ func _bot_click(at: Vector2, button: MouseButton) -> void:
 ## --calib: throws straight shots at every power on an empty board and prints where they
 ## end up, to fill in CALIB. `--tilt 0..1` tries another angle than the CPU's.
 func _run_calibration() -> void:
-	values.clear()
-	for i in COLS * ROWS:
-		values.append(1)
-	_paint_grid()
 	await get_tree().physics_frame
 	var results := {}
 	var li := OS.get_cmdline_user_args().find("--tilt")

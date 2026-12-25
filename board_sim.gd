@@ -278,6 +278,12 @@ static func score_team(grid: Array, values: Array, w: int, h: int, t: int) -> Di
 			col.append(Vector2i(x, y))
 		all_lines.append(col)
 
+	return score_lines(grid, values, w, all_lines, t)
+
+
+## The scoring itself, over any set of straight lines (the hex stage has slanted ones).
+## A full line shorter than bingo_min is no BINGO.
+static func score_lines(grid: Array, values: Array, w: int, all_lines: Array, t: int, bingo_min := 2) -> Dictionary:
 	var total := 0
 	var found := []
 	for line in all_lines:
@@ -290,7 +296,7 @@ static func score_team(grid: Array, values: Array, w: int, h: int, t: int) -> Di
 				var pts := 0
 				for rc in run:
 					pts += values[rc.y * w + rc.x]
-				var bingo: bool = run.size() == line.size()
+				var bingo: bool = run.size() == line.size() and run.size() >= bingo_min
 				if bingo:
 					pts *= BINGO_MULT
 				total += pts
