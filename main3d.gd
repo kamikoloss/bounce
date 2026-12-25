@@ -110,8 +110,8 @@ const GIMMICK_DESC := {
 	"trampoline": "乗ったボールを高く跳ね上げる",
 	"ramp": "転がってきたボールを飛ばす。向きを変えられる",
 }
-const PLACE_MIN := Vector2(-TABLE_HALF_W + 0.35, GRID_Z0 + 0.35)  # gimmicks go anywhere on the grid
-const PLACE_MAX := Vector2(TABLE_HALF_W - 0.35, -2.8)              # or the floor, but clear of the first bounce
+const PLACE_MIN := Vector2(-TABLE_HALF_W + 0.35, GRID_Z0 + 0.35)  # gimmicks go anywhere on the floor
+const PLACE_MAX := Vector2(TABLE_HALF_W - 0.35, -2.8)              # off the cells, but clear of the first bounce
 const GIMMICK_SPACING := 1.0
 const CHOICES := 3
 
@@ -499,7 +499,7 @@ func _start_place() -> void:
 		_cpu_say("goal")
 	state = State.PLACE
 	_set_ghost(choices[selected])
-	message = "ラウンド %d：ギミックを 1 つ選んで、床かマスの上に置こう。\n右クリック / ホイールで回転。" % (round_i + 1)
+	message = "ラウンド %d：ギミックを 1 つ選んで、マスにかからない床に置こう。\n右クリック / ホイールで回転。" % (round_i + 1)
 
 
 func next_turn() -> void:
@@ -1271,24 +1271,27 @@ func _best_gift_cell(t: int) -> Vector2i:
 func _cpu_place(t: int) -> void:
 	var id := game_id
 	var type: String = choices.pick_random() if not choices.is_empty() else GIMMICK_TYPES.pick_random()
+	var rot := randi_range(0, 7) * PI / 4.0
 	var spots: Array[Vector2] = []
 	for attempt in 200:
 		var p := Vector2(randf_range(PLACE_MIN.x, PLACE_MAX.x), randf_range(PLACE_MIN.y, PLACE_MAX.y))
-		if _can_place(p):
+		if _can_place(type, p, rot):
 			spots.append(p)
 			if spots.size() == 4:
 				break
 	if spots.is_empty():
 		return
 	var spot: Vector2 = spots.pop_back()
-	var rot := randi_range(0, 7) * PI / 4.0
 	if not autoplay or realtime:
 		_set_ghost(type, t)
 		ghost.rotation.y = rot
 		ghost.visible = true
 		_cpu_enter()
 		var follow := func() -> void: ghost.position = Vector3(cpu_cursor.x, 0.0, cpu_cursor.y)
-		var turn := func() -> void: ghost.rotation.y += [0.0, PI / 4.0, -PI / 4.0].pick_random()
+		var turn := func() -> void:
+			var to: float = ghost.rotation.y + [0.0, PI / 4.0, -PI / 4.0].pick_random()
+			if _can_place(type, spot, to):  # it must still fit where it ends up
+				ghost.rotation.y = to
 		follow.call()
 		if not await _cpu_wander(spots, spot, follow, turn):
 			return
@@ -1311,7 +1314,29 @@ func _cpu_consider(c: Vector2i) -> bool:
 	return true
 
 
-func _can_place(p: Vector2) -> bool:
+## The outline of a gimmick on the floor around its center (x, z), as points close together.
+func _footprint(type: String, rot: float) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	var half := Vector2.ZERO
+	match type:
+		"wall":
+			half = Vector2(WALL_LEN, WALL_T) * 0.5
+		"ramp":
+			half = Vector2(RAMP_SIZE.z, RAMP_SIZE.x) * 0.5
+		_:
+			var r: float = {"bumper": BUMPER_R, "trampoline": TRAMP_R, "spinner": SPIN_LEN * 0.5}[type]
+			for i in 32:
+				pts.append(Vector2.from_angle(TAU * i / 32.0) * r)
+			return pts
+	for i in 17:
+		var k := i / 8.0 - 1.0
+		for q in [Vector2(k, -1), Vector2(k, 1), Vector2(-1, k), Vector2(1, k)]:
+			pts.append((q * half).rotated(-rot))
+	return pts
+
+
+## Gimmicks stay on the floor: no part of one may reach over a cell.
+func _can_place(type: String, p: Vector2, rot: float) -> bool:
 	if p.x < PLACE_MIN.x or p.x > PLACE_MAX.x or p.y < PLACE_MIN.y or p.y > PLACE_MAX.y:
 		return false
 	for g in gimmicks:
@@ -1320,6 +1345,9 @@ func _can_place(p: Vector2) -> bool:
 	for b in balls:
 		var bp: Vector3 = (b.body as Node3D).global_position
 		if p.distance_to(Vector2(bp.x, bp.z)) < 0.45:
+			return false
+	for q in _footprint(type, rot):
+		if _cell_of(Vector3(p.x + q.x, 0.0, p.y + q.y)) != Vector2i(-1, -1):
 			return false
 	return true
 
@@ -1396,7 +1424,7 @@ func _unhandled_input(event: InputEvent) -> void:
 						selected = i
 						_set_ghost(choices[selected])
 						return
-				if _can_place(mouse_w):
+				if _can_place(choices[selected], mouse_w, ghost_rot):
 					_add_gimmick(choices[selected], mouse_w, ghost_rot, PLAYER)
 					_set_ghost("")
 					state = State.WAIT
@@ -1957,7 +1985,7 @@ func _process(delta: float) -> void:
 		ghost.visible = on
 		ghost.position = Vector3(mouse_w.x, 0.0, mouse_w.y)
 		ghost.rotation.y = ghost_rot
-		ghost.scale = Vector3.ONE if _can_place(mouse_w) else Vector3.ONE * 0.6
+		ghost.scale = Vector3.ONE if _can_place(ghost_type, mouse_w, ghost_rot) else Vector3.ONE * 0.6
 	if state == State.PLACE:
 		mouse = get_viewport().get_mouse_position()
 		mouse_w = _floor_point(mouse)
@@ -2400,7 +2428,7 @@ func _draw_rules() -> void:
 			+ "\n図の緑は置ける範囲、黄色は置く個数の例。緑の中ならどこでもいい。"
 			+ "\nラウンドの終わりに達成していれば札の点が入る。未達成で相手がその形を作っていたら、相手が半分を横取り。"
 			+ "\n最終ラウンドは札の点が %d 倍。" % GOAL_LAST_MULT],
-		["ギミック", "毎ラウンド、お互い 1 つずつ置く。床でもマスの上でも OK。右クリックかホイールで回転。"],
+		["ギミック", "毎ラウンド、お互い 1 つずつ置く。マスの上には置けない。右クリックかホイールで回転。"],
 		["キー", "H：ルール　R：やり直し・ステージ選び\nスペース：投げるときのクリックの代わり\nF1：バウンドの目安（デバッグ）"],
 	]
 	var w := RULES_BOX.size.x / 2.0 - 52.0
@@ -2578,7 +2606,7 @@ func _run_mousebot() -> void:
 				_bot_click(_proj(Vector3(1.0, 0, -5.0)), MOUSE_BUTTON_RIGHT)  # rotate once
 				for k in 20:
 					var p := Vector3(randf_range(PLACE_MIN.x, PLACE_MAX.x), 0.0, randf_range(PLACE_MIN.y, PLACE_MAX.y))
-					if _can_place(Vector2(p.x, p.z)):
+					if _can_place(choices[selected], Vector2(p.x, p.z), ghost_rot):
 						_bot_click(_proj(p), MOUSE_BUTTON_LEFT)
 						break
 			State.AIM:
